@@ -15,14 +15,14 @@ from pathlib import Path
 import numpy as np
 import pyloudnorm as pyln
 import soundfile as sf
-from scipy.signal import resample_poly
+from scipy.signal import correlate, resample_poly
 
 
 def fingerprint(audio):
     return hashlib.sha256(audio.astype("<f4", copy=False).tobytes()).hexdigest()
 
 
-def load_package(package: Path):
+def load_package(package: Path, *, reconstruction=False):
     plan = json.loads(package.read_text(encoding="utf-8-sig"))
     first, end = plan["window"]
     stop = plan.get("check_end", end)
@@ -37,13 +37,15 @@ def load_package(package: Path):
         raise ValueError("window must cover at least half a second")
     if type(stop) is not int or ("check_end" in plan and stop - end < rate // 2):
         raise ValueError("check_end needs at least half a second after window")
-    if (
+    if reconstruction and ("candidates" in plan or "check_end" in plan):
+        raise ValueError("use a single unchanged window for reconstruction")
+    if not reconstruction and (
         not isinstance(plan["candidates"], list)
         or not 1 <= len(plan["candidates"]) <= 100
     ):
         raise ValueError("provide 1 to 100 candidates")
     root = package.resolve().parent
-    mixes, keys = {}, {}
+    mixes, keys, anchors = {}, {}, {}
     seen, paths = set(), set()
     origin = plan["stems"][0]["start"]
     length = None
@@ -52,8 +54,23 @@ def load_package(package: Path):
         if not isinstance(name, str) or not name.strip() or name in seen:
             raise ValueError("missing or duplicate source ID")
         seen.add(name)
-        if stem["role"] not in ("key", "mix"):
-            raise ValueError(f"{name} needs a mix or key role")
+        role = stem["role"]
+        if role not in ("key", "mix") and (
+            not reconstruction or role not in ("pre_main", "repeat") or role in anchors
+        ):
+            raise ValueError(f"unknown or duplicate reference role for {name}")
+        if role != "mix" and "gain_linear" in stem:
+            raise ValueError("only audible stems can carry fader gain")
+        delay = stem.get("delay_frames", 0)
+        if role not in ("mix", "key") and "delay_frames" in stem:
+            raise ValueError("reference prints cannot be shifted")
+        if type(delay) is not int or not 0 <= delay < stop:
+            raise ValueError(
+                "delay_frames must be a nonnegative integer below render length"
+            )
+        scale = stem.get("gain_linear", 1)
+        if type(scale) not in (int, float) or not 0 <= scale <= 4:
+            raise ValueError("gain_linear must be between 0 and 4")
         if type(stem["start"]) is not int or stem["start"] != origin:
             raise ValueError("stems must share a common start frame")
         path = (root / stem["file"]).resolve()
@@ -76,11 +93,133 @@ def load_package(package: Path):
             samples = src.read(stop, dtype="float32")
         if len(samples) != stop or not np.isfinite(samples).all():
             raise ValueError(f"invalid samples in {name}")
-        if stem["role"] == "mix":
-            mixes[name] = samples
+        if delay:
+            delayed = np.zeros_like(samples)
+            delayed[delay:] = samples[:-delay]
+            samples = delayed
+        if role == "mix":
+            mixes[name] = samples if scale == 1 else samples * scale
         else:
             keys[name] = samples
-    return plan, mixes, keys
+            if role != "key":
+                anchors[role] = samples
+    if not mixes:
+        raise ValueError("provide an audible stem")
+    return plan, mixes, keys, anchors
+
+
+def rms(samples):
+    power = np.einsum("ij,ij->", samples, samples, dtype=np.float64)
+    return float(np.sqrt(power / samples.size))
+
+
+def difference_levels(residual, reference):
+    level = rms(reference)
+    error = rms(residual)
+    return {
+        "residual_rms": error,
+        "residual_peak": float(np.max(np.abs(residual))),
+        "reference_rms": level,
+        "relative_db": float(20 * np.log10(error / level)) if error and level else None,
+    }
+
+
+def compare_print(audio, reference, rate):
+    """Measure the uncorrected difference. Estimate timing on a loud excerpt."""
+    if not np.isfinite(audio).all() or not np.any(reference):
+        raise ValueError("invalid sum or silent pre_main")
+    residual = audio - reference
+    return {
+        **difference_levels(residual, reference),
+        **timing(audio, reference, rate),
+    }, residual
+
+
+def timing(audio, reference, rate, *, source_gain=None):
+    """Signed stereo correlation near the loudest four seconds of the source."""
+    span = rate * 4
+    at = max(
+        range(0, len(audio), span),
+        key=lambda i: rms(audio[i : i + span]) ** 2 * len(audio[i : i + span]),
+    )
+    at = min(at, max(len(audio) - span, 0))
+    a = audio[at : at + span].astype(np.float64)
+    b = reference[at : at + span].astype(np.float64)
+    if source_gain is not None:
+        # The second argument here is sum minus pre-Main. Subtracting it from
+        # this source removes every other modeled contribution from pre-Main.
+        a *= source_gain
+        b = a - b
+    radius = min(rate // 4, len(a) - 1)
+    center = len(a) - 1
+    cross = sum(
+        correlate(x, y, method="fft")[center - radius : center + radius + 1]
+        for x, y in zip(a.T, b.T, strict=True)
+    )
+    norm = rms(a) * rms(b) * a.size
+    strongest = int(np.argmax(np.abs(cross)))
+    valid = norm > 0 and cross[strongest] != 0
+    return {
+        "lag_frames": strongest - radius if valid else None,
+        "correlation": float(np.clip(cross[strongest] / norm, -1, 1))
+        if valid
+        else None,
+        "probe_offset": at,
+        "probe_frames": len(a),
+    }
+
+
+def reconstruct(package: Path, output: Path) -> dict:
+    if output.exists():
+        raise ValueError("use a fresh output directory")
+    try:
+        plan, mixes, keys, anchors = load_package(package, reconstruction=True)
+        if "pre_main" not in anchors:
+            raise ValueError("provide one simultaneous pre_main print")
+        plan.setdefault("target", next(iter(mixes)))
+        signal, combine, to_main = route(plan, mixes, keys)
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError(f"invalid stem package ({exc})") from exc
+    first, end = plan["window"]
+    rate = plan["rate"]
+    baseline = combine(signal)[first:end]
+    reference = anchors["pre_main"][first:end]
+    result, residual = compare_print(baseline, reference, rate)
+    report = {
+        "schema": "nebula-carrier/reconstruction-v1",
+        "start": plan["stems"][0]["start"] + first,
+        "frames": len(reference),
+        "rate": rate,
+        "window": plan["window"],
+        "stems": plan["stems"],
+        "buses": plan.get("buses", []),
+        "baseline_sha256": fingerprint(baseline),
+        "sum": result,
+        "sources": {
+            name: timing(data[first:end], residual, rate, source_gain=to_main[name])
+            for name, data in mixes.items()
+        },
+    }
+    # Preserve the entire comparison and also isolate the common recorded interval.
+    start = max(
+        [first]
+        + [s.get("delay_frames", 0) for s in plan["stems"] if s["role"] == "mix"]
+    )
+    report["overlap"] = {
+        "start": plan["stems"][0]["start"] + start,
+        "frames": end - start,
+        **difference_levels(residual[start - first :], reference[start - first :]),
+    }
+    if "repeat" in anchors:
+        report["repeat"], _ = compare_print(
+            anchors["repeat"][first:end], reference, rate
+        )
+    encoded = json.dumps(report, indent=2, allow_nan=False)
+    output.mkdir()
+    sf.write(output / "baseline.wav", baseline, rate, subtype="FLOAT")
+    sf.write(output / "residual.wav", residual, rate, subtype="FLOAT")
+    (output / "report.json").write_text(encoded, encoding="utf8")
+    return report
 
 
 def peak(signal):
@@ -173,7 +312,12 @@ def route(plan, mixes, keys):
                 audio = audio * scale
         return audio
 
-    return signal, combine
+    # Compute each leaf's contribution at Main, including all parent bus trims.
+    to_main = {name: 1.0 for name in roots}
+    for name in reversed(order):
+        for child in inputs[name]:
+            to_main[child] = to_main[name] * gains[name]
+    return signal, combine, to_main
 
 
 LIMITS = {
@@ -340,8 +484,8 @@ def render(
     if output.exists():
         raise ValueError("use a fresh output directory")
     try:
-        plan, mixes, keys = load_package(package)
-        target, combine = route(plan, mixes, keys)
+        plan, mixes, keys, _ = load_package(package)
+        target, combine, _ = route(plan, mixes, keys)
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"invalid stem package ({exc})") from exc
     first, end = plan["window"]

@@ -65,6 +65,7 @@ def main() -> None:
     offline.add_argument("package", type=Path)
     offline.add_argument("output", type=Path)
     offline.add_argument("--unit-pipe", type=Path, help="Trusted local Nebula unit_pipe executable")
+    offline.add_argument("--reconstruct", action="store_true", help="Compare the routed sum with pre-Main prints")
     offline.add_argument("--blind", action="store_true", help="Randomize A/B and save a separate answer key")
 
     inspect = sub.add_parser("inspect-set", help="Read an Ableton .als file without modifying it")
@@ -218,11 +219,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "offline":
         try:
-            from .offline import render
+            from .offline import reconstruct, render
         except ImportError as exc:
             parser.error(f"Install nebula-carrier[offline] first ({exc})")
         try:
-            trial = render(args.package, args.output, args.unit_pipe, blind=args.blind)
+            if args.reconstruct:
+                if args.blind or args.unit_pipe:
+                    parser.error("reconstruction cannot use --blind or --unit-pipe")
+                trial = reconstruct(args.package, args.output)
+            else:
+                trial = render(args.package, args.output, args.unit_pipe, blind=args.blind)
             print(json.dumps(trial, allow_nan=False))
         except (ValueError, OSError, RuntimeError) as exc:
             parser.error(str(exc))

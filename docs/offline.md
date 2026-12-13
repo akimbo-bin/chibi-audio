@@ -30,6 +30,34 @@ Run `nebula-carrier offline package.json trial-01 --blind`. All input paths reso
 
 The half-open window uses frames relative to the file start. Audio before it warms the processor. Optional `check_end` reserves the following passage after any detector context, excluded from selection. Both windows must last at least half a second. Use short excerpts as the engine buffers the input. Keep normalization off and the original prints intact.
 
+## Reconstruct the pre-master
+
+Before changing any effects, print the audible buses and the input to Main simultaneously. Repeat the same unchanged capture at the same start to measure natural variation. Keep the processed Main print for listening separately. From the example above, with extra `pre.wav` and `repeat.wav` files, create a separate audit package.
+
+```python
+audit = {
+    "rate": 48000,
+    "window": [0, 384000],
+    "stems": [
+        stem("drums"),
+        stem("bass"),
+        {**stem("pre"), "role": "pre_main"},
+        {**stem("repeat"), "role": "repeat"},
+    ],
+}
+Path("audit.json").write_text(json.dumps(audit, indent=2), encoding="utf8")
+```
+
+Run `nebula-carrier offline audit.json check-01 --reconstruct`. One `pre_main` print is required. The optional `repeat` is another independent pre-Main print. Only `mix` sources enter the audible graph. All sources follow the same file, hash and timing checks. The audit uses one window and accepts no candidates, check_end, unit pipe or blind assignment.
+
+- `baseline.wav` contains the routed float sum. `residual.wav` contains that sum minus pre-Main with no level matching, shifting or normalization beyond explicitly declared routing. Monitor cautiously at low level.
+- `report.json` records RMS and absolute peak error. `relative_db` is 20 log10(residual RMS / pre-Main RMS). Exact cancellation has zero RMS and a null decibel value. A silent pre-Main is rejected. Compare the error with `repeat` and inspect local transients. An unstable repeat cannot prove a correct routing graph.
+- A `mix` stem can declare `gain_linear` from 0 to 4, default 1. Apply the verified linear fader multiplier if a tap precedes the fader. A normalized UI position is not a gain multiplier. Account for pan, automation, sends and returns at capture.
+- `delay_frames` on a mix or key stem delays the recorded signal by a nonnegative integer number of frames before routing and trial processing. The delay fills the beginning with zeros and cuts the same number of frames from the end. Allow pre-roll and tail. `sum` includes this boundary. `overlap` covers only the portion of the window where all audible inputs have recorded data.
+- Signed stereo correlation searches ±250 ms on a high-energy excerpt up to four seconds long. A negative `lag_frames` suggests the source leads the reference. Negative `correlation` suggests a polarity difference. For each source the comparison subtracts the other declared contributions from pre-Main. Silent or uncorrelated probes can have no meaningful offset. Repeated beats, other unaligned tracks and narrow-band signals can mislead. Verify any proposed change on a new interval. No correction is inferred or applied automatically.
+
+For a mix experiment, reuse the verified `mix` entries, gains, delays and buses. Remove both reference roles and add the target, candidates and evaluation windows. Keep the exact capture and audit report for comparison if the processing chain changes.
+
 ## Buses and signal order
 
 Omit `buses` to route every audible stem to Main. To group sources, add this before writing the example package.

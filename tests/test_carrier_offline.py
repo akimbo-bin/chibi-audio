@@ -584,3 +584,162 @@ def test_native_unity_is_transparent_from_frame_zero_at_all_package_rates():
             np.testing.assert_array_equal(
                 np.frombuffer(payload, "<f4").reshape(x.shape), x
             )
+
+
+def add_print(tmp_path, project, role, audio):
+    path = tmp_path / f"{role}.wav"
+    sf.write(path, audio, 48000, subtype="FLOAT")
+    project["stems"].append(
+        {
+            "role": role,
+            "id": role,
+            "file": path.name,
+            "start": 200,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+    )
+
+
+def test_reconstruct_compares_fixed_fader_sum_without_summing_anchors_and_keys(
+    tmp_path, project
+):
+    del project["candidates"], project["target"]
+    project["stems"][1]["gain_linear"] = 0.25
+    drums, bass = [
+        sf.read(tmp_path / f"{name}.wav", dtype="float32")[0]
+        for name in ("drums", "bass")
+    ]
+    anchor = drums + bass * 0.25
+    add_print(tmp_path, project, "pre_main", anchor)
+    add_print(tmp_path, project, "repeat", anchor * 0.99)
+    result = run(tmp_path, project, "--reconstruct")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["sum"]["residual_rms"] == 0
+    assert report["sum"]["lag_frames"] == 0
+    assert report["sum"]["relative_db"] is None
+    assert report["repeat"]["relative_db"] == pytest.approx(-40, abs=0.01)
+    assert report["start"] == 24200
+    np.testing.assert_array_equal(
+        sf.read(tmp_path / "trial/baseline.wav")[0], anchor[24000:]
+    )
+    assert not np.any(sf.read(tmp_path / "trial/residual.wav")[0])
+
+
+def test_reconstruct_reports_early_bus_and_only_delays_on_explicit_request(
+    tmp_path, project
+):
+    project.pop("target")
+    project.pop("candidates")
+    project["stems"] = project["stems"][:1]
+    project["window"] = [0, 96000]
+    noise = np.random.default_rng(18).normal(0, 0.1, (96000, 2)).astype("float32")
+    path = tmp_path / "drums.wav"
+    sf.write(path, noise, 48000, subtype="FLOAT")
+    project["stems"][0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    delayed = np.zeros_like(noise)
+    delayed[5029:] = noise[:-5029]
+    add_print(tmp_path, project, "pre_main", delayed)
+    early = run(tmp_path, project, "--reconstruct")
+    assert early.returncode == 0, early.stderr
+    report = json.loads(early.stdout)
+    assert report["sum"]["lag_frames"] == -5029
+    assert report["sum"]["relative_db"] > 0
+    assert report["sources"]["drums"]["lag_frames"] == -5029
+    np.testing.assert_array_equal(sf.read(tmp_path / "trial/baseline.wav")[0], noise)
+    project["stems"][0]["delay_frames"] = 5029
+    aligned = run(tmp_path, project, "--reconstruct", out="corrected")
+    assert aligned.returncode == 0, aligned.stderr
+    assert json.loads(aligned.stdout)["sum"]["residual_peak"] == 0
+    assert json.loads(aligned.stdout)["overlap"]["start"] == 200 + 5029
+    assert json.loads(aligned.stdout)["overlap"]["frames"] == 96000 - 5029
+    np.testing.assert_array_equal(
+        sf.read(tmp_path / "corrected/baseline.wav")[0], delayed
+    )
+
+
+def test_reconstruct_identifies_inversion_and_does_not_normalize(tmp_path, project):
+    project.pop("candidates")
+    project["stems"] = project["stems"][:1]
+    drums = sf.read(tmp_path / "drums.wav", dtype="float32")[0]
+    add_print(tmp_path, project, "pre_main", -drums)
+    result = run(tmp_path, project, "--reconstruct")
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["sum"]["correlation"] == pytest.approx(-1)
+    assert report["sum"]["relative_db"] == pytest.approx(6.0206, abs=0.001)
+    np.testing.assert_array_equal(
+        sf.read(tmp_path / "trial/residual.wav")[0], drums[24000:] * 2
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "missing",
+        "duplicate",
+        "silent",
+        "delay",
+        "reference_gain",
+        "wrong_gain",
+        "negative",
+        "fraction",
+        "routing",
+        "candidate",
+        "wrong_hash",
+        "blind",
+    ],
+)
+def test_bad_reconstruction_creates_no_outputs(tmp_path, project, kind):
+    audio = sf.read(tmp_path / "drums.wav")[0]
+    if kind != "candidate":
+        project.pop("candidates")
+    if kind != "missing":
+        add_print(
+            tmp_path,
+            project,
+            "pre_main",
+            audio if kind != "silent" else np.zeros_like(audio),
+        )
+    if kind == "duplicate":
+        project["stems"][2]["role"] = "pre_main"
+    if kind == "delay":
+        project["stems"][-1]["delay_frames"] = 1
+    if kind == "reference_gain":
+        project["stems"][-1]["gain_linear"] = 0.9
+    if kind == "wrong_gain":
+        project["stems"][0]["gain_linear"] = True
+    if kind in ("negative", "fraction"):
+        project["stems"][0]["delay_frames"] = -1 if kind == "negative" else 0.5
+    if kind == "routing":
+        project["buses"] = [{"id": "group", "inputs": ["pre_main"]}]
+    if kind == "wrong_hash":
+        project["stems"][-1]["sha256"] = "00"
+    flags = ["--reconstruct"]
+    if kind == "blind":
+        flags.append("--blind")
+    assert run(tmp_path, project, *flags).returncode == 2
+    assert not (tmp_path / "trial").exists()
+
+
+def test_source_lag_excludes_a_louder_sibling_in_another_bus(tmp_path, project):
+    del project["candidates"]
+    project["stems"] = project["stems"][:2]
+    x = np.random.default_rng(19).normal(0, 0.02, (96000, 2)).astype("<f4")
+    loud = np.zeros_like(x)
+    loud[601:] = 5 * x[:-601]
+    for stem, samples in zip(project["stems"], (x, loud), strict=True):
+        path = tmp_path / stem["file"]
+        sf.write(path, samples, 48000, subtype="FLOAT")
+        stem["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    project["buses"] = [
+        {"id": "low", "inputs": ["bass"], "gain_db": -3},
+        {"id": "all", "inputs": ["drums", "low"], "gain_db": -3},
+    ]
+    trim = 10 ** (-3 / 20)
+    add_print(tmp_path, project, "pre_main", (x + loud * trim) * trim)
+    trial = run(tmp_path, project, "--reconstruct")
+    assert trial.returncode == 0, trial.stderr
+    sources = json.loads(trial.stdout)["sources"]
+    assert sources["drums"]["lag_frames"] == 0
+    assert sources["drums"]["correlation"] > 0.99999
