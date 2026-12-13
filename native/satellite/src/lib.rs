@@ -65,7 +65,20 @@ impl Writer {
     }
 
     pub fn push(&mut self, start: i64, frames: &[[f32; 2]]) {
-        if frames.is_empty() {
+        self.publish(start, frames.len(), |i| frames[i]);
+    }
+
+    /// Publish a host block without interleaving it in temporary storage.
+    pub fn push_planar(&mut self, start: i64, left: &[f32], right: &[f32]) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        self.publish(start, left.len(), |i| [left[i], right[i]]);
+        true
+    }
+
+    fn publish(&mut self, start: i64, count: usize, frame: impl Fn(usize) -> [f32; 2]) {
+        if count == 0 {
             return;
         }
         let r = &self.0;
@@ -77,18 +90,17 @@ impl Writer {
         let old = r.used.load(Relaxed);
         let contiguous = r.start.load(Relaxed).checked_add(old as i64) == Some(start);
         let history = if contiguous { old } else { 0 };
-        let used = (history + frames.len()).min(CAPACITY);
-        for [l, right] in &frames[frames.len().saturating_sub(CAPACITY)..] {
+        let used = (history + count).min(CAPACITY);
+        for i in count.saturating_sub(CAPACITY)..count {
+            let [l, right] = frame(i);
             let stereo = u64::from(l.to_bits()) | (u64::from(right.to_bits()) << 32);
             r.samples[head].store(stereo, Relaxed);
             head = (head + 1) % CAPACITY;
         }
         r.head.store(head, Relaxed);
         r.used.store(used, Relaxed);
-        r.start.store(
-            start.saturating_add(frames.len() as i64 - used as i64),
-            Relaxed,
-        );
+        r.start
+            .store(start.saturating_add(count as i64 - used as i64), Relaxed);
         r.revision.fetch_add(1, Release);
     }
 }
@@ -101,6 +113,25 @@ impl Drop for Writer {
 }
 
 impl Reader {
+    /// Single-attempt audio-thread copy. Only consume the output on Some.
+    /// The revision identifies the publication, independently of ring wrap.
+    pub fn copy_latest(&self, left: &mut [f32], right: &mut [f32]) -> Option<u64> {
+        let r = &self.0;
+        let count = left.len();
+        let revision = r.revision.load(Acquire);
+        if revision & 1 != 0 || count == 0 || count != right.len() || count > r.used.load(Relaxed) {
+            return None;
+        }
+        let first = r.head.load(Relaxed) + CAPACITY - count;
+        for i in 0..count {
+            let bits = r.samples[(first + i) % CAPACITY].load(Relaxed);
+            left[i] = f32::from_bits(bits as u32);
+            right[i] = f32::from_bits((bits >> 32) as u32);
+        }
+        fence(Acquire);
+        (revision == r.revision.load(Relaxed)).then_some(revision)
+    }
+
     /// One attempt. If the writer overtakes the copy, poll again on the next UI tick.
     pub fn since(&self, previous: u64) -> Option<Window> {
         let r = &self.0;

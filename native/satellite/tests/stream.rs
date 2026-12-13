@@ -106,3 +106,22 @@ fn oversized_block_preserves_the_latest_samples_in_time_order() {
     assert_eq!(result.frames[..4095], frames[905..]);
     assert_eq!(result.frames[4095], [0.0, 0.0]);
 }
+
+#[test]
+fn planar_keys_are_chronological_and_require_a_complete_live_window() {
+    let (mut writer, reader) = stream(BUS, 48000);
+    let (mut l, mut r) = ([0.; 3], [0.; 3]);
+    assert!(reader.copy_latest(&mut l, &mut r).is_none());
+    assert!(!writer.push_planar(0, &[1.], &[]));
+    assert!(writer.push_planar(0, &[1., 2.], &[-1., -2.]));
+    assert!(reader.copy_latest(&mut l, &mut r).is_none());
+    assert!(writer.push_planar(2, &[3., 4.], &[-3., -4.]));
+    let revision = reader.copy_latest(&mut l, &mut r).unwrap();
+    assert_eq!(l, [2., 3., 4.]);
+    assert_eq!(r, [-2., -3., -4.]);
+    assert_eq!(reader.since(0).unwrap().revision, revision);
+    assert!(reader.copy_latest(&mut l, &mut r[..1]).is_none());
+    assert!(reader.copy_latest(&mut [], &mut []).is_none());
+    writer.reset();
+    assert!(reader.copy_latest(&mut l, &mut r).is_none());
+}
