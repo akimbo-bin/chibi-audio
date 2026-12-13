@@ -15,7 +15,8 @@ from pathlib import Path
 import numpy as np
 import pyloudnorm as pyln
 import soundfile as sf
-from scipy.signal import correlate, resample_poly
+from scipy.ndimage import correlate1d
+from scipy.signal import butter, correlate, firwin, lfilter, resample_poly, sosfilt
 
 
 def fingerprint(audio):
@@ -37,13 +38,21 @@ def load_package(package: Path, *, reconstruction=False):
         raise ValueError("window must cover at least half a second")
     if type(stop) is not int or ("check_end" in plan and stop - end < rate // 2):
         raise ValueError("check_end needs at least half a second after window")
-    if reconstruction and ("candidates" in plan or "check_end" in plan):
+    if reconstruction and any(
+        k in plan for k in ("candidates", "check_end", "audition_index")
+    ):
         raise ValueError("use a single unchanged window for reconstruction")
     if not reconstruction and (
         not isinstance(plan["candidates"], list)
         or not 1 <= len(plan["candidates"]) <= 100
     ):
         raise ValueError("provide 1 to 100 candidates")
+    if "audition_index" in plan:
+        choice = plan["audition_index"]
+        if type(choice) is not int or not 0 <= choice < len(plan["candidates"]):
+            raise ValueError(
+                "audition_index must name an existing zero-based candidate"
+            )
     root = package.resolve().parent
     mixes, keys, anchors = {}, {}, {}
     seen, paths = set(), set()
@@ -366,16 +375,33 @@ def lane(points, frames):
 
 
 def validate(candidate, binary, keys, frames):
+    if isinstance(candidate, dict) and set(candidate) == {"punch_db"}:
+        validate_lane(candidate["punch_db"], (-6, 6), frames, "punch_db")
+        return
     if isinstance(candidate, dict) and set(candidate) == {"gain_db"}:
         validate_lane(candidate["gain_db"], (-12, 12), frames, "gain_db")
         return
     if not isinstance(candidate, dict) or len(candidate) != 1:
         raise ValueError("provide a single candidate action")
+    if "space" in candidate:
+        knobs = candidate["space"]
+        if (
+            not isinstance(knobs, dict)
+            or not knobs
+            or knobs.keys() - {"width_db", "reflections"}
+        ):
+            raise ValueError("space expects width_db or reflections or both")
+        validate_lane(knobs.get("width_db", 0), (-6, 6), frames, "width_db")
+        validate_lane(knobs.get("reflections", 0), (0, 0.5), frames, "reflections")
+        return
     if "duck_eq" in candidate:
         knobs = candidate["duck_eq"]
         limits = DUCK_LIMITS
-        if not isinstance(knobs, dict) or knobs.keys() != limits.keys() | {"key"}:
+        if not isinstance(knobs, dict) or knobs.keys() - {"mix"} != limits.keys() | {
+            "key"
+        }:
             raise ValueError("provide a complete duck_eq configuration")
+        validate_lane(knobs.get("mix", 1), (0, 1), frames, "mix")
         if not isinstance(knobs["key"], str) or knobs["key"] not in keys:
             raise ValueError("duck_eq needs a control-only key stem")
     elif "compressor" in candidate:
@@ -387,7 +413,7 @@ def validate(candidate, binary, keys, frames):
         if type(delay) not in (int, float) or not 0 <= delay <= 10:
             raise ValueError("compressor lookahead must be fixed within 0 to 10 ms")
     else:
-        raise ValueError("expected gain_db, compressor or duck_eq")
+        raise ValueError("expected gain_db, punch_db, space, compressor or duck_eq")
     for name, (lo, hi) in limits.items():
         value = knobs[name]
         if name == "threshold" and "compressor" in candidate:
@@ -399,19 +425,106 @@ def validate(candidate, binary, keys, frames):
         raise ValueError("native processing requires --unit-pipe")
 
 
+def width_radius(rate):
+    return round(rate * 0.005)
+
+
+def stereo_metrics(signal):
+    """Measure the summed passage. A silent channel has undefined correlation."""
+    left, right = signal.astype(np.float64).T
+    mono = (left + right) * 0.5
+    energy = np.mean(left * left + right * right) * 0.5
+    centered_l = left - left.mean()
+    centered_r = right - right.mean()
+    norm = np.sqrt(np.mean(centered_l**2) * np.mean(centered_r**2))
+    return {
+        "correlation": float(np.clip(np.mean(centered_l * centered_r) / norm, -1, 1))
+        if norm
+        else None,
+        "mono_rms_ratio": math.sqrt(np.mean(mono**2) / energy) if energy else None,
+    }
+
+
 def context_frames(candidate, rate):
+    if candidate.get("space", {}).get("width_db"):
+        return width_radius(rate)
     ms = candidate.get("compressor", {}).get("lookahead", 0)
     # Match the native fixed tap (f32 arithmetic, halves round away from zero).
     samples = np.float32(ms) * np.float32(0.001) * np.float32(rate)
     return math.floor(float(samples) + 0.5)
 
 
+def space(target, rate, width_db=0, reflections=0):
+    """Change existing side energy and add optional early reflections from the mid."""
+    result = target.copy()
+    if width_db:
+        # Center the FIR on the dry frame so the stereo adjustment adds no delay.
+        radius = width_radius(rate)
+        kernel = firwin(2 * radius + 1, 500, pass_zero=False, fs=rate)
+        side = (target[:, 0] - target[:, 1]) * 0.5
+        upper = correlate1d(side, kernel, mode="constant")
+        if isinstance(width_db, list):
+            width_db = lane(width_db, len(target))
+        delta = upper * (gain(width_db) - 1)
+        result[:, 0] += delta
+        result[:, 1] -= delta
+    if reflections:
+        band = butter(2, (380, 3600), btype="bandpass", fs=rate, output="sos")
+        mid = sosfilt(band, target.mean(axis=1)).astype(np.float32)
+        # Independent sparse paths, no feedback. Delay in ms and signed amplitude.
+        paths = (
+            ((15.7, 0.6), (26.3, -0.49), (41.9, 0.36), (56.1, 0.25)),
+            ((19.1, 0.58), (31.7, -0.5), (37.3, 0.39), (62.9, 0.24)),
+        )
+        if isinstance(reflections, list):
+            reflections = lane(reflections, len(target))
+        for channel, taps in enumerate(paths):
+            wet = np.zeros_like(mid)
+            for ms, amount in taps:
+                delay = round(rate * ms / 1000)
+                wet[delay:] += mid[:-delay] * amount
+            result[:, channel] += wet * reflections
+    return result
+
+
+def punch(target, rate, depth):
+    """Stereo-linked transient gain. Both detectors use only past and present samples."""
+
+    def smooth(samples, ms):
+        decay = math.exp(-1000 / (rate * ms))
+        return lfilter([1 - decay], [1, -decay], samples)
+
+    power = np.mean(np.square(target, dtype=np.float64), axis=1)
+    fast = smooth(power, 2)
+    slow = smooth(power, 40)
+    # Ignore small fluctuations and settle back to unity on sustained notes.
+    rise_db = 10 * np.log10((fast + 1e-10) / (slow + 1e-10))
+    onset = smooth(np.clip((rise_db - 2) / 8, 0, 1), 0.75)
+    if isinstance(depth, list):
+        depth = lane(depth, len(target))
+    return target * gain(onset * depth).astype(np.float32)[:, None]
+
+
+def restored(audio, target, meter, first, end, latency):
+    # Do not try to calculate a loudness difference between two silent windows.
+    if np.array_equal(audio[first:end], target[first:end]):
+        return audio, 0.0, latency
+    trim = loudness(meter, target[first:end]) - loudness(meter, audio[first:end])
+    return audio * gain(trim), trim, latency
+
+
 def process(target, candidate, binary, meter, first, end, keys):
+    if "space" in candidate:
+        audio = space(target, meter.rate, **candidate["space"])
+        return restored(audio, target, meter, first, end, 0)
     if "gain_db" in candidate:
         db = candidate["gain_db"]
         if isinstance(db, list):
             db = lane(db, len(target))[:, None]
         return target * gain(db), 0.0, 0
+    if "punch_db" in candidate:
+        audio = punch(target, meter.rate, candidate["punch_db"])
+        return restored(audio, target, meter, first, end, 0)
     aligned = False
     if "duck_eq" in candidate:
         knobs = candidate["duck_eq"]
@@ -464,9 +577,13 @@ def process(target, candidate, binary, meter, first, end, keys):
     audio = np.frombuffer(payload, dtype="<f4").reshape(target.shape)
     if not np.isfinite(audio).all():
         raise ValueError("invalid DSP samples")
+    if "duck_eq" in candidate and "mix" in knobs:
+        wet = knobs["mix"]
+        if isinstance(wet, list):
+            wet = lane(wet, len(target))[:, None]
+        audio = (1 - wet) * target + wet * audio
     # Restore the processed stem before matching the whole sum.
-    trim = loudness(meter, target[first:end]) - loudness(meter, audio[first:end])
-    return audio * gain(trim), trim, latency
+    return restored(audio, target, meter, first, end, latency)
 
 
 def audition(meter, original, matched, swap):
@@ -514,15 +631,21 @@ def render(
         report["unit_pipe_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     for candidate in plan["candidates"]:
         validate(candidate, binary, keys, len(target))
+    spatial = any("space" in c for c in plan["candidates"])
+    if spatial:
+        report["baseline_stereo"] = stereo_metrics(baseline)
     # A single guard for the entire batch prevents candidate selection from moving
     # the boundary. Every candidate gets at most its own detector context.
     guard = max(context_frames(c, rate) for c in plan["candidates"])
     check_start = end + guard
     if "check_end" in plan and len(target) - check_start < rate // 2:
-        raise ValueError("reserve half a second after compressor lookahead")
+        raise ValueError(
+            "reserve half a second after compressor lookahead or width filter context"
+        )
     report["detector_context_frames"] = guard if "check_end" in plan else 0
+    requested = plan.get("audition_index")
     best = None
-    for candidate in plan["candidates"]:
+    for index, candidate in enumerate(plan["candidates"]):
         # Only the exact future detector context can influence the scored samples.
         stop = end + context_frames(candidate, rate)
         audio, restore, delay = process(
@@ -542,9 +665,13 @@ def render(
                 "peak_reduction_db": change,
             }
         )
-        if best is None or change > best[0]:
+        if spatial:
+            report["results"][-1]["stereo"] = stereo_metrics(matched)
+        if index == requested or (
+            requested is None and (best is None or change > best[0])
+        ):
             best = change, matched
-            report["audition_index"] = len(report["results"]) - 1
+            report["audition_index"] = index
 
     chosen = report["results"][report["audition_index"]]
     replay, _, delay = process(
@@ -580,6 +707,9 @@ def render(
             "fixed_delta_lu": delta,
             "matched_peak_reduction_db": peak(reference) - peak(rematched),
         }
+        if spatial:
+            report["check"]["baseline_stereo"] = stereo_metrics(reference)
+            report["check"]["stereo"] = stereo_metrics(rematched)
     encoded = json.dumps(report, indent=2, allow_nan=False)
     output.mkdir()
     for name, audio in files.items():

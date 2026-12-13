@@ -78,7 +78,7 @@ The renderer precomputes fixed branches, then replays the path to Main. The v3 r
 
 Build the Rust example in a compatible Nebula FX engine checkout with `cargo build --release -p nebula-fx --example unit_pipe`. Pass its full local path via `--unit-pipe`. Only the command line can select this trusted binary. Its digest is recorded and checked again after replay. No Nebula DSP source or binary is bundled here.
 
-Use 1–100 candidates. Each item specifies `gain_db` from −12 to 12, one compressor configuration or one keyed EQ configuration. For example, to try 100 configurations replace the candidates before writing the package.
+Use 1–100 candidates. Each item specifies `gain_db` from −12 to 12, `punch_db` from −6 to 6, or one `space`, `compressor` or `duck_eq` configuration. To try 100 configurations replace the candidates before writing the package.
 
 ```python
 from itertools import product
@@ -110,6 +110,46 @@ Use a current native build for threshold rides or explicit lookahead. Threshold 
 
 The selection window always stays the same length. With `check_end`, each candidate may read its own lookahead beyond the window. The shared check begins after the **largest** such delay in the batch. For example, at 48 kHz, 6.2 ms reserves 298 frames. Leave at least half a second after this interval. `detector_context_frames` records the reservation. `check.start` gives the first check frame in project coordinates. Without a check the renderer supplies silence beyond the file window. For comparisons across batches, use the same lookahead range or align to the common check interval.
 
+## Transient shaping and audition choice
+
+To test whether the start of a hit needs more definition, try these settings on the first example. No native binary is needed.
+
+```python
+package["candidates"] = [
+    {"gain_db": 0},
+    {"punch_db": 2},
+    {"punch_db": [[0, 0], [48000, 0], [50400, 3], [144000, 3], [146400, 0]]},
+]
+package["audition_index"] = 1
+```
+
+Punch compares short and long stereo power envelopes (2 and 40 ms). A rise of 2–10 dB progressively engages the selected depth with a 0.75 ms smoothing time. Positive depth emphasizes attacks and negative depth softens them. There is no lookahead or channel delay. Pre-roll keeps the first sustained note from looking like a new onset. The gain ride rules apply to depth. A zero depth leaves the waveform unchanged before loudness matching.
+
+For punch and keyed EQ the renderer restores target loudness across the selection, then matches the sum. This can shift the overall gain even outside a local edit. The check uses the same target trim. Compare the attack with the following sustain at the same hit positions in both files.
+
+Set the optional top-level `audition_index` to any zero-based candidate index to hear that candidate and its check even if it increases peaks. All candidates are still scored. Omit the field to select by peak reduction. When changing the candidate list, update or remove the index.
+
+## Stereo placement and early reflections
+
+Use the same stereo print for each trial. Listen to the mono fold and the stereo output, especially during gaps in the bass. For example, to audition short reflections and a slight reduction in drum width, start with the first package and set these fields.
+
+```python
+package["target"] = "drums"
+package["candidates"] = [
+    {"gain_db": 0},
+    {"space": {"width_db": -1.5}},
+    {"space": {"width_db": -1.5, "reflections": [[0, 0], [48000, 0.12], [144000, 0.12], [168000, 0]]}},
+]
+package["audition_index"] = 2
+```
+
+Supply one or both controls. Each accepts a fixed value or a lane using the gain ride frame rules. Omitted values default to zero. No native executable is needed.
+
+* `width_db` adjusts existing left-minus-right content by −6 to +6 dB through a 500 Hz high-pass filter. This leaves the mono sum intact before loudness restoration. A mono input has no side signal to widen. The centered filter keeps dry timing unchanged and reserves 5 ms of future context for nonzero settings or lanes. As with compressor lookahead, the largest context in the batch determines the start of the check.
+* `reflections` blends in short stereo reflections at linear amounts from 0 to 0.5. The two channels use different delay patterns fed from the centered signal between 380 Hz and 3.6 kHz. The first tap arrives around 16 ms and the last around 63 ms. The lane controls the return level. Supply pre-roll and a tail inside the input to hear the complete decay. Reflections can change the mono signal.
+
+The renderer restores target loudness before matching the sum. When any candidate uses `space`, the report includes `baseline_stereo` and a `stereo` object on each result, plus both measurements inside `check` when reserved. `correlation` measures the Pearson correlation of left and right, with null for a constant channel. `mono_rms_ratio` divides the RMS of (L + R) / 2 by stereo RMS. Identical channels give 1 and opposite channels give 0. Whole-window values can hide a short cancellation. Check exposed fills separately.
+
 ## Aligned ducking
 
 For an independent control print called `trigger.wav`, start from an **unducked** bass stem. Add this to the first example before writing the package. These settings exercise the routing.
@@ -126,12 +166,14 @@ package["candidates"] = [
 
 Use a build supporting `unit_pipe point_eq --key-stdin`. It reads interleaved float32 L, R, key L, key R and returns stereo. Both signals start together at frame zero, including pre-roll. Point 10 uses a bell in DUCK mode. The detector hears the selected band of the control print. The audible target gets a loudness correction before the full mix match.
 
-All eight fields are required. The key must name a control-only stem. Frequency spans 20–20,000 Hz, gain −12 to 0 dB, Q 0.2–10, threshold −60 to 0 dB, ratio 1–10, attack 0.5–200 ms and release 5–1,000 ms. This path assumes zero reported latency. Sends, arbitrary chains, variable latency and automation of other controls remain future work.
+All eight fields are required. The key must name a control-only stem. Frequency spans 20–20,000 Hz, gain −12 to 0 dB, Q 0.2–10, threshold −60 to 0 dB, ratio 1–10, attack 0.5–200 ms and release 5–1,000 ms. This path assumes zero reported latency.
+
+An optional ninth field inside `duck_eq`, `mix`, blends the dry target (0) and keyed EQ (1, default) before loudness restoration. Use a fixed fraction or a linear lane such as `[[0, 0], [48000, 1], [144000, 1], [148800, 0]]`. Frame rules match gain automation. The detector keeps running while the blend is dry.
 
 ## Reading a trial
 
 - `baseline.wav` contains the baseline window sum including the declared bus trims in float format. Monitor the matched files instead, since the raw sum can exceed full scale.
-- `A.wav` and `B.wav` compare that sum and the candidate with the largest reduction in 4× interpolated peak at matched loudness. All candidates can be worse than baseline. Treat this metric as a screening estimate. Compare the transients, balance and groove yourself.
+- `A.wav` and `B.wav` compare that sum and the requested candidate, defaulting to the largest reduction in 4× interpolated peak at matched loudness. All candidates can be worse than baseline. Treat this metric as a screening estimate. Compare the transients, balance and groove yourself.
 - `check-A.wav` and `check-B.wav` use the same order on the reserved bars. Fixed trims transfer first. An independent match then isolates peak change from a loudness change. Each pair targets −18 LUFS with common attenuation when needed to keep estimated peaks below −1 dBFS. The CLI rejects a mismatch above 0.05 LU.
 - Default A is the original. With `--blind` a random assignment is stored separately in `key.json`. Share only the neutral pairs for a listening test.
 - `report.json` is the completion record. It lists hashes, parameters, offsets, raw changes, level corrections, zero-based selection and the replay result. A replay must produce identical float32 samples over the selected window. Save the input package alongside this record. The check result describes generalization on this excerpt only.

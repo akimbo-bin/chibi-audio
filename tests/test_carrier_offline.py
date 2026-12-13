@@ -743,3 +743,171 @@ def test_source_lag_excludes_a_louder_sibling_in_another_bus(tmp_path, project):
     sources = json.loads(trial.stdout)["sources"]
     assert sources["drums"]["lag_frames"] == 0
     assert sources["drums"]["correlation"] > 0.99999
+
+
+def test_punch_brings_out_hits_and_keeps_stereo_and_timing(tmp_path, project):
+    project["stems"] = project["stems"][:1]
+    project["window"] = [0, 48000]
+    project["check_end"] = 96000
+    project["candidates"] = [{"punch_db": 4}]
+    path = tmp_path / "drums.wav"
+    hit = np.zeros((96000, 2))
+    hit[4800:21600] = [0.2, -0.05]
+    hit[52800:69600] = [0.2, -0.05]
+    sf.write(path, hit, 48000, subtype="FLOAT")
+    project["stems"][0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    result = run(tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["replay_verified"]
+    assert report["check"]["start"] == 48200
+    for name in ("B", "check-B"):
+        y, _ = sf.read(tmp_path / "trial" / f"{name}.wav")
+        assert np.flatnonzero(y[:, 0])[0] == 4800
+        np.testing.assert_allclose(y[:, 1], -0.25 * y[:, 0])
+        assert y[5040, 0] > y[20000, 0] * 1.25
+
+
+def test_keyed_eq_can_be_confined_to_a_phrase(tmp_path, project):
+    import os
+
+    binary = os.environ.get("NEBULA_UNIT_PIPE")
+    if not binary:
+        pytest.skip("supply unit_pipe with keyed EQ support")
+    path = tmp_path / "key.wav"
+    path.write_bytes((tmp_path / "drums.wav").read_bytes())
+    project["stems"][2]["sha256"] = project["stems"][0]["sha256"]
+    candidate = duck()
+    candidate["duck_eq"]["mix"] = [
+        [0, 0],
+        [12000, 0],
+        [18000, 1],
+        [54000, 1],
+        [66000, 0],
+    ]
+    project.update(
+        stems=project["stems"][::2],
+        window=[0, 48000],
+        check_end=96000,
+        candidates=[candidate],
+    )
+    result = run(tmp_path, project, "--unit-pipe", binary)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["replay_verified"]
+    first = sf.read(tmp_path / "trial/B.wav")[0]
+    second = sf.read(tmp_path / "trial/check-B.wav")[0]
+    assert np.std(first[24000:]) < np.std(first[4800:9600]) * 0.45
+    assert np.std(second[:4800]) < np.std(second[-4800:]) * 0.45
+
+
+def test_requested_audition_can_override_the_peak_ranking(tmp_path, project):
+    project.update(
+        candidates=[{"gain_db": 0}, {"gain_db": -0.5}],
+        audition_index=1,
+        window=[0, 48000],
+        check_end=96000,
+    )
+    result = run(tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["results"][1]["peak_reduction_db"] < 0
+    assert report["audition_index"] == 1
+    assert report["replay_verified"]
+    assert report["results"][1]["raw_sha256"] != report["baseline_sha256"]
+    project["audition_index"] = 2
+    assert run(tmp_path, project, out="invalid").returncode == 2
+    assert not (tmp_path / "invalid").exists()
+
+
+def test_zero_punch_is_a_true_bypass_on_a_silent_target(tmp_path, project):
+    path = tmp_path / "drums.wav"
+    sf.write(path, np.zeros((96000, 2)), 48000, subtype="FLOAT")
+    project["stems"][0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    project["candidates"] = [{"punch_db": 0}, {"punch_db": [[0, 0], [48000, 0]]}]
+    result = run(tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    for row in report["results"]:
+        assert row["raw_sha256"] == report["baseline_sha256"]
+
+
+def test_space_width_ride_changes_treble_image_while_protecting_bass(tmp_path, project):
+    project["stems"] = project["stems"][:1]
+    t = np.arange(96000) / 48000
+    center = 0.1 * np.sin(2 * np.pi * 900 * t)
+    sides = 0.04 * (np.sin(2 * np.pi * 80 * t) + np.sin(2 * np.pi * 3000 * t))
+    path = tmp_path / "drums.wav"
+    sf.write(
+        path, np.column_stack([center + sides, center - sides]), 48000, subtype="FLOAT"
+    )
+    project["stems"][0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    project.update(
+        window=[0, 48000],
+        check_end=96000,
+        candidates=[{"space": {"width_db": [[0, 0], [24000, 0], [26000, 6]]}}],
+    )
+    result = run(tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["replay_verified"]
+    assert report["check"]["start"] == 48200 + 240
+    y = sf.read(tmp_path / "trial/B.wav")[0]
+    mono = y.mean(axis=1)
+    np.testing.assert_allclose(mono / mono.max(), center[:48000] / 0.1, atol=1e-6)
+    side = y[:, 0] - y[:, 1]
+    before = abs(np.fft.rfft(side[2400:14400]))
+    after = abs(np.fft.rfft(side[30000:42000]))
+    assert after[20] / before[20] == pytest.approx(1, abs=0.005)
+    assert after[750] / before[750] == pytest.approx(2, abs=0.01)
+
+
+def test_space_reflections_follow_dry_hit_and_release_on_both_channels(
+    tmp_path, project
+):
+    project["stems"] = project["stems"][:1]
+    hit = np.zeros((96000, 2))
+    hit[12000] = 0.7
+    hit[60000] = 0.7
+    path = tmp_path / "drums.wav"
+    sf.write(path, hit, 48000, subtype="FLOAT")
+    project["stems"][0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    project.update(
+        window=[0, 48000],
+        check_end=96000,
+        candidates=[{"space": {"reflections": [[0, 0.4], [30000, 0.4], [48000, 0]]}}],
+    )
+    result = run(tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["replay_verified"]
+    assert report["check"]["start"] == 48200
+    y = sf.read(tmp_path / "trial/B.wav")[0]
+    assert np.argmax(abs(y[:, 0])) == 12000
+    assert not np.any(y[:12000]) and not np.any(y[12001:12600])
+    tail = y[12600:16000]
+    assert (np.max(abs(tail), axis=0) > 0.001).all()
+    assert np.max(abs(tail[:, 0] - tail[:, 1])) > 0.001
+    assert np.max(abs(y[18000:])) < 1e-8
+    check = sf.read(tmp_path / "trial/check-B.wav")[0]
+    assert np.count_nonzero(check) == 2
+
+
+def test_space_report_warns_about_mono_cancellation_in_reserved_bars(tmp_path, project):
+    project["stems"] = project["stems"][:1]
+    path = tmp_path / "drums.wav"
+    x, rate = sf.read(path)
+    x[48000:, 1] *= -1
+    sf.write(path, x, rate, subtype="FLOAT")
+    project["stems"][0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    project.update(
+        window=[0, 48000], check_end=96000, candidates=[{"space": {"width_db": 0}}]
+    )
+    result = run(tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["results"][0]["raw_sha256"] == report["baseline_sha256"]
+    assert report["baseline_stereo"]["correlation"] == pytest.approx(1)
+    assert report["results"][0]["stereo"]["mono_rms_ratio"] == pytest.approx(1)
+    assert report["check"]["baseline_stereo"]["correlation"] == pytest.approx(-1)
+    assert report["check"]["stereo"]["mono_rms_ratio"] == 0
