@@ -1,6 +1,6 @@
 # Offline trials
 
-The first renderer takes a common-start stereo WAV package, processes one audible stem and sums the rest unchanged. Use the [capture checklist](../.agents/skills/carrier-capture/SKILL.md) to establish what the files actually contain. Matching timestamps and lengths cannot prove acoustic alignment.
+Carrier takes a common-start stereo WAV package, builds a fixed routing graph and varies one audible stem or bus at a time. Use the [capture checklist](../.agents/skills/carrier-capture/SKILL.md) to establish what the files actually contain. Matching timestamps and lengths cannot prove acoustic alignment.
 
 ## Reproducible example
 
@@ -26,15 +26,31 @@ package = {
 Path("package.json").write_text(json.dumps(package, indent=2), encoding="utf8")
 ```
 
-Run `nebula-carrier offline package.json trial-01 --blind`. All input paths resolve inside the package directory. Each source needs a unique ID and file. Use `mix` for audible sources and `key` for control-only files. Keys are validated and excluded from summing. Sidechain processing is pending. Use equal file lengths and one rate of 44100, 48000, 88200, 96000 or 192000 Hz. Prefer float WAV.
+Run `nebula-carrier offline package.json trial-01 --blind`. All input paths resolve inside the package directory. Each source needs a unique ID and file. Use `mix` for audible sources and `key` for control-only files. Keys are validated and excluded from summing. A keyed EQ can read one aligned control stem. Use equal file lengths and one rate of 44100, 48000, 88200, 96000 or 192000 Hz. Prefer float WAV.
 
 The half-open window uses frames relative to the file start. Audio before it warms the processor. Optional `check_end` reserves the immediately following passage, excluded from selection. Both windows must last at least half a second. Use short excerpts as the engine buffers the input. Keep normalization off and the original prints intact.
+
+## Buses and signal order
+
+Omit `buses` to route every audible stem to Main. To group sources, add this before writing the example package.
+
+```python
+package["buses"] = [
+    {"id": "rhythm", "inputs": ["kit", "bass"], "gain_db": -2},
+    {"id": "kit", "inputs": ["drums"]},
+]
+package["target"] = "kit"
+```
+
+Each bus sums its inputs in order, applies an optional −12 to +12 dB trim (default 0), then applies the trial if targeted. A parent receives that result once. Every audible node without a parent feeds Main in declaration order, stems before buses. IDs must be unique across both lists. Empty buses, feedback, repeated inputs, missing IDs and audible routes from keys fail validation. A group print and the children it already contains still count twice if supplied as separate files. Check this at capture.
+
+The renderer precomputes fixed branches, then replays the path to Main. The v2 report includes the routing list. Older flat packages still work. For three or more stems the explicit ordering can change rounding from v1, which summed the target last. Compare hashes within the same renderer version.
 
 ## Native trial
 
 Build the Rust example in a compatible Nebula FX engine checkout with `cargo build --release -p nebula-fx --example unit_pipe`. Pass its full local path via `--unit-pipe`. Only the command line can select this trusted binary. Its digest is recorded and checked again after replay. No Nebula DSP source or binary is bundled here.
 
-Use 1–100 candidates. Each item specifies either `gain_db` from −12 to 12 or one compressor configuration. For example, to try 100 configurations replace the candidates before writing the package.
+Use 1–100 candidates. Each item specifies `gain_db` from −12 to 12, one compressor configuration or one keyed EQ configuration. For example, to try 100 configurations replace the candidates before writing the package.
 
 ```python
 from itertools import product
@@ -47,9 +63,27 @@ package["candidates"] = [
 
 Threshold spans −60 to 0 dB, ratio 1 to 20, attack 0.1 to 200 ms and release 10 to 2000 ms. The native adapter sets AUTO and SUB SAFE off. It restores the compressed stem's window loudness before summing. Gain-only moves intentionally change balance.
 
+## Aligned ducking
+
+For an independent control print called `trigger.wav`, start from an **unducked** bass stem. Add this to the first example before writing the package. These settings exercise the routing.
+
+```python
+package["stems"].append({**stem("trigger"), "role": "key"})
+package["target"] = "bass"
+package["candidates"] = [
+    {"gain_db": 0},
+    {"duck_eq": {"key": "trigger", "freq": 90, "gain": -3, "q": 1,
+                 "threshold": -30, "ratio": 3, "attack": 2, "release": 90}},
+]
+```
+
+Use a build supporting `unit_pipe point_eq --key-stdin`. It reads interleaved float32 L, R, key L, key R and returns stereo. Both signals start together at frame zero, including pre-roll. Point 10 uses a bell in DUCK mode. The detector hears the selected band of the control print. The audible target gets a loudness correction before the full mix match.
+
+All eight fields are required. The key must name a control-only stem. Frequency spans 20–20,000 Hz, gain −12 to 0 dB, Q 0.2–10, threshold −60 to 0 dB, ratio 1–10, attack 0.5–200 ms and release 5–1,000 ms. This path assumes zero reported latency. Sends, arbitrary chains, automation and plugin delay compensation remain future work.
+
 ## Reading a trial
 
-- `baseline.wav` contains the untouched window sum in float format. Monitor the matched files instead, since the raw sum can exceed full scale.
+- `baseline.wav` contains the baseline window sum including the declared bus trims in float format. Monitor the matched files instead, since the raw sum can exceed full scale.
 - `A.wav` and `B.wav` compare that sum and the candidate with the largest reduction in 4× interpolated peak at matched loudness. All candidates can be worse than baseline. Treat this metric as a screening estimate. Compare the transients, balance and groove yourself.
 - `check-A.wav` and `check-B.wav` use the same order on the reserved bars. Fixed trims transfer first. An independent match then isolates peak change from a loudness change. Each pair targets −18 LUFS with common attenuation when needed to keep estimated peaks below −1 dBFS. The CLI rejects a mismatch above 0.05 LU.
 - Default A is the original. With `--blind` a random assignment is stored separately in `key.json`. Share only the neutral pairs for a listening test.

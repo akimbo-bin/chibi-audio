@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import subprocess
+from graphlib import TopologicalSorter
 from pathlib import Path
 
 import numpy as np
@@ -41,7 +42,7 @@ def load_package(package: Path):
     ):
         raise ValueError("provide 1 to 100 candidates")
     root = package.resolve().parent
-    mixes = {}
+    mixes, keys = {}, {}
     seen, paths = set(), set()
     origin = plan["stems"][0]["start"]
     length = None
@@ -76,9 +77,9 @@ def load_package(package: Path):
             raise ValueError(f"invalid samples in {name}")
         if stem["role"] == "mix":
             mixes[name] = samples
-    if plan["target"] not in mixes:
-        raise ValueError("target must be a mix stem")
-    return plan, mixes
+        else:
+            keys[name] = samples
+    return plan, mixes, keys
 
 
 def peak(signal):
@@ -100,6 +101,80 @@ def gain(db):
     return 10 ** (db / 20)
 
 
+def route(plan, mixes, keys):
+    """Pre-mix every fixed branch. Replay only the target's path to Main."""
+    buses = plan.get("buses", [])
+    if not isinstance(buses, list):
+        raise TypeError("expected a list of buses")
+    inputs = {name: [] for name in mixes}
+    gains = {}
+    parent = {}
+    for bus in buses:
+        if not isinstance(bus, dict) or set(bus) - {"id", "inputs", "gain_db"}:
+            raise ValueError("invalid bus definition")
+        name, children = bus["id"], bus["inputs"]
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or name in inputs
+            or name in keys
+        ):
+            raise ValueError("missing or duplicate bus ID")
+        if not isinstance(children, list) or not children:
+            raise ValueError("bus requires inputs")
+        db = bus.get("gain_db", 0)
+        if type(db) not in (int, float) or not -12 <= db <= 12:
+            raise ValueError("expected bus gain_db within ±12 dB")
+        gains[name] = gain(db)
+        inputs[name] = children
+        for child in children:
+            if not isinstance(child, str) or child in parent:
+                raise ValueError("each audio input needs exactly one destination")
+            parent[child] = name
+    if parent.keys() - inputs.keys():
+        raise ValueError("only audible stems and buses can feed a bus")
+    target = plan["target"]
+    if target not in inputs:
+        raise ValueError("target must be a mix stem or bus")
+    order = list(TopologicalSorter(inputs).static_order())
+    chain = []
+    current = target
+    while current in parent:
+        current = parent[current]
+        chain.append(current)
+    ancestors = set(chain)
+    fixed = dict(mixes)
+    for name in order:
+        if name in gains and name not in ancestors:
+            fixed[name] = sum(fixed.pop(i) for i in inputs[name]) * gains[name]
+    signal = fixed.pop(target)
+    # Preserve the sum order even when changing targets. Regrouping floats
+    # around the moving branch would change the unchanged pass's digest.
+    stages = []
+    current = target
+    roots = [name for name in inputs if name not in parent]
+    for name in [*chain, None]:
+        children = roots if name is None else inputs[name]
+        pivot = children.index(current)
+        prefix = [fixed.pop(i) for i in children[:pivot]]
+        tail = [fixed.pop(i) for i in children[pivot + 1 :]]
+        stages.append((sum(prefix) if prefix else None, tail, gains.get(name, 1)))
+        current = name
+
+    def combine(audio):
+        n = len(audio)
+        for prefix, tail, scale in stages:
+            if prefix is not None:
+                audio = prefix[:n] + audio
+            for sibling in tail:
+                audio = audio + sibling[:n]
+            if scale != 1:
+                audio = audio * scale
+        return audio
+
+    return signal, combine
+
+
 LIMITS = {
     "threshold": (-60, 0),
     "ratio": (1, 20),
@@ -108,36 +183,70 @@ LIMITS = {
 }
 
 
-def validate(candidate, binary):
+DUCK_LIMITS = {
+    "freq": (20, 20000),
+    "gain": (-12, 0),
+    "q": (0.2, 10),
+    "threshold": (-60, 0),
+    "ratio": (1, 10),
+    "attack": (0.5, 200),
+    "release": (5, 1000),
+}
+DUCK_NAMES = {"threshold": "thr", "attack": "atk", "release": "rel"}
+
+
+def validate(candidate, binary, keys):
     if isinstance(candidate, dict) and set(candidate) == {"gain_db"}:
         value = candidate["gain_db"]
         if type(value) in (float, int) and -12 <= value <= 12:
             return
         raise ValueError("expected gain_db within ±12 dB")
-    if not isinstance(candidate, dict) or set(candidate) != {"compressor"}:
-        raise ValueError("expected gain_db or compressor")
-    knobs = candidate["compressor"]
-    if not isinstance(knobs, dict) or knobs.keys() != LIMITS.keys():
-        raise ValueError("provide compressor threshold, ratio, attack and release")
-    for name, (lo, hi) in LIMITS.items():
+    if not isinstance(candidate, dict) or len(candidate) != 1:
+        raise ValueError("provide a single candidate action")
+    if "duck_eq" in candidate:
+        knobs = candidate["duck_eq"]
+        limits = DUCK_LIMITS
+        if not isinstance(knobs, dict) or knobs.keys() != limits.keys() | {"key"}:
+            raise ValueError("provide a complete duck_eq configuration")
+        if not isinstance(knobs["key"], str) or knobs["key"] not in keys:
+            raise ValueError("duck_eq needs a control-only key stem")
+    elif "compressor" in candidate:
+        knobs = candidate["compressor"]
+        limits = LIMITS
+        if not isinstance(knobs, dict) or knobs.keys() != limits.keys():
+            raise ValueError("provide compressor threshold, ratio, attack and release")
+    else:
+        raise ValueError("expected gain_db, compressor or duck_eq")
+    for name, (lo, hi) in limits.items():
         value = knobs[name]
         if type(value) not in (float, int) or not lo <= value <= hi:
             raise ValueError(f"invalid {name}")
     if binary is None:
-        raise ValueError("compressor requires --unit-pipe")
+        raise ValueError("native processing requires --unit-pipe")
 
 
-def process(target, candidate, binary, meter, first, end):
+def process(target, candidate, binary, meter, first, end, keys):
     if "gain_db" in candidate:
         return target * gain(candidate["gain_db"]), 0.0
-    settings = ",".join(f"{k}={candidate['compressor'][k]}" for k in LIMITS)
-    env = dict(os.environ, SET=settings + ",auto=0,sub_safe=0", RATE=str(meter.rate))
+    if "duck_eq" in candidate:
+        knobs = candidate["duck_eq"]
+        settings = "b10_on=1,b10_dyn=1,b10_dmode=2," + ",".join(
+            f"b10_{DUCK_NAMES.get(k, k)}={knobs[k]}" for k in DUCK_LIMITS
+        )
+        args = ["point_eq", "--key-stdin"]
+        samples = np.column_stack((target, keys[knobs["key"]][: len(target)]))
+    else:
+        settings = ",".join(f"{k}={candidate['compressor'][k]}" for k in LIMITS)
+        settings += ",auto=0,sub_safe=0"
+        args = ["compressor"]
+        samples = target
+    env = dict(os.environ, SET=settings, RATE=str(meter.rate))
     try:
         child = subprocess.run(
-            [str(binary), "compressor"],
+            [str(binary), *args],
             env=env,
             timeout=60,
-            input=target.astype("<f4", copy=False).tobytes(),
+            input=samples.astype("<f4", copy=False).tobytes(),
             capture_output=True,
             check=False,
         )
@@ -168,25 +277,26 @@ def render(
     if output.exists():
         raise ValueError("use a fresh output directory")
     try:
-        plan, mixes = load_package(package)
+        plan, mixes, keys = load_package(package)
+        target, combine = route(plan, mixes, keys)
     except (KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"invalid stem package ({exc})") from exc
     first, end = plan["window"]
     rate = plan["rate"]
-    target = mixes.pop(plan["target"])
-    bed = sum(mixes.values(), np.zeros_like(target))
-    baseline = (bed + target)[first:end]
+    original = combine(target)
+    baseline = original[first:end]
     meter = pyln.Meter(rate)
     level = loudness(meter, baseline)
     original_peak = peak(baseline)
     report = {
-        "schema": "nebula-carrier/offline-v1",
+        "schema": "nebula-carrier/offline-v2",
         "start": plan["stems"][0]["start"] + first,
         "frames": len(baseline),
         "rate": rate,
         "baseline_sha256": fingerprint(baseline),
         "stems": plan["stems"],
         "target": plan["target"],
+        "buses": plan.get("buses", []),
         "window": plan["window"],
         "baseline_lufs": level,
         "baseline_peak4x_dbfs": original_peak,
@@ -196,11 +306,13 @@ def render(
         binary = binary.resolve(strict=True)
         report["unit_pipe_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     for candidate in plan["candidates"]:
-        validate(candidate, binary)
+        validate(candidate, binary, keys)
     best = None
     for candidate in plan["candidates"]:
-        audio, restore = process(target[:end], candidate, binary, meter, first, end)
-        raw = bed[first:end] + audio[first:end]
+        audio, restore = process(
+            target[:end], candidate, binary, meter, first, end, keys
+        )
+        raw = combine(audio)[first:end]
         trim = level - loudness(meter, raw)
         matched = raw * gain(trim)
         change = original_peak - peak(matched)
@@ -218,8 +330,8 @@ def render(
             report["audition_index"] = len(report["results"]) - 1
 
     chosen = report["results"][report["audition_index"]]
-    replay, _ = process(target, chosen["settings"], binary, meter, first, end)
-    replay = bed + replay
+    replay, _ = process(target, chosen["settings"], binary, meter, first, end, keys)
+    replay = combine(replay)
     if fingerprint(replay[first:end]) != chosen["raw_sha256"]:
         raise ValueError("selected render failed replay")
     if (
@@ -234,7 +346,7 @@ def render(
     report["audition_trim_db"], pair = audition(meter, baseline, best[1], swap)
     files = {"baseline": baseline, "A": pair[0], "B": pair[1]}
     if "check_end" in plan:
-        reference = bed[end:] + target[end:]
+        reference = original[end:]
         applied = replay[end:] * gain(chosen["match_db"])
         delta = loudness(meter, applied) - loudness(meter, reference)
         rematched = applied * gain(-delta)

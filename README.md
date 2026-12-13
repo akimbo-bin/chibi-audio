@@ -2,7 +2,7 @@
 
 An artist-directed mixing workspace for Ableton and Nebula FX. Start with an existing production, test a specific change against the same passage, check another section and decide by ear.
 
-**Development status** · The portable Rust stream now feeds the existing Carrier VST3 in an experimental Nebula FX build. Headless tests cover pass-through and EQ ducking. Live recall, multiple editors and project isolation in the plugin still need validation. This repository also provides a local CLI for offline stem comparisons, two skills and the original Live capture and analysis tools. The integrated session UI and remote knob control are planned.
+**Development status** · The portable Rust stream now feeds the existing Carrier VST3 in an experimental Nebula FX build. Headless tests cover pass-through, EQ ducking and concurrent spectrum readers. Live recall, real editor performance and project isolation still need validation. This repository also provides a local CLI for offline stem comparisons, two skills and the original Live capture and analysis tools. The integrated session UI and remote knob control are planned.
 
 [Product decisions and development order](docs/carrier.md) · [Offline package format](docs/offline.md) · [KISSKISSKISS pilot](docs/pilot-kisskisskiss.md) · [Operator rules](AGENTS.md)
 
@@ -16,7 +16,7 @@ nebula-carrier --help
 nebula-carrier offline ./session/package.json ./trial-01 --blind
 ```
 
-Start with a gain comparison. Native compression additionally requires a trusted local build of Nebula's Rust `unit_pipe` example. The CLI writes matched auditions and a reproducible report to a new directory. The offline path never opens Live.
+Start with a gain comparison. Use nested buses to test a stem or group. Native compression and keyed EQ require a trusted local build of Nebula's Rust `unit_pipe` example. The CLI writes matched auditions and a reproducible report to a new directory. The offline path never opens Live.
 
 ## Working with a model
 
