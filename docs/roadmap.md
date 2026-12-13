@@ -1,4 +1,10 @@
-# Roadmap
+# Nebula Carrier roadmap
+
+[The seven-phase Carrier decision](carrier.md) sets the implementation order. Start with Satellite validation and offline rendering. Then migrate KISSKISSKISS, add section-aware analysis, macros, model integration and finally ARA after Live 13 is available to the owner.
+
+## Earlier Chibi Audio roadmap and evidence
+
+The original milestones below preserve pilot evidence and integration plans. The Carrier decision takes precedence for sequencing.
 The roadmap is deliberately pilot-first. New platform work is allowed only when the current acceptance boundary needs it.
 ## R0 - Establish reality and a safe playground - DONE
 Completed:

@@ -1,6 +1,6 @@
 # Architecture
 ## Authority model
-Chibi Core is the eventual workflow authority. Chibi Audio supplies typed production capabilities; it must not create a parallel scheduler, task database, or autonomous authority.
+[Carrier's product decision](carrier.md) governs development. The Rust Satellite stream supports observation. The [offline CLI](offline.md) performs bounded local experiments from stem packages. The following Live and ChibiTap adapters remain available for capture and final verification.
 The DAW bridge is an executor. The analysis stack is evidence. The artist remains the acceptance authority for subjective musical choices.
 ## 1. Two project snapshots, one reconciled model
 ### Saved snapshot
@@ -42,8 +42,8 @@ ChibiTap is the primary audio-rate evidence path. It is a deliberately small JUC
 Responsibilities stay separated:
 - the Live Remote Script owns structured Ableton state, browser access, transport and narrowly authorized parameter control;
 - ChibiTap owns transparent audio observation only;
-- local Chibi Audio services own capture manifests, artifact hashing, analysis and experiment comparison;
-- Chibi Core remains the eventual workflow authority.
+- local Carrier services own capture manifests, artifact hashing, analysis and comparisons
+- Core integration is optional for local rendering.
 
 The model-facing bridge exposes dedicated `chibitap_setup`, `chibitap_configure`, `chibitap_capture`, and bounded transport capabilities rather than a generic plugin setter. Placement/configuration is fenced by exact track name/index, final-device identity, expected Tap ID / Capture state, and Set signature; capture toggles likewise require fresh before-state guards.
 
@@ -136,5 +136,5 @@ Every write batch follows:
 `REFRESH -> RESOLVE -> CHECKPOINT -> MUTATE -> VERIFY -> MEASURE -> ACCEPT/ROLLBACK`
 If the observed effect cannot be confirmed, effect state is UNKNOWN and the mutation must be reconciled before any replay.
 ## 10. Chibi integration
-Once the pilot surface is stable, expose these capabilities through Chibi Core. Core remains the durable planner/task authority; Chibi Audio is a specialized executor + evidence system.
+For Core-managed workflows, Core owns scheduling. Carrier supplies production tools and evidence.
 See [ecosystem-research.md](ecosystem-research.md) for upstream component decisions and [pilot-kisskisskiss.md](pilot-kisskisskiss.md) for the first proof.

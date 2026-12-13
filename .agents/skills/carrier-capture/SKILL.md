@@ -1,0 +1,16 @@
+---
+name: carrier-capture
+description: Plan or verify audio observation points for Nebula Carrier, Satellite, ChibiTap and Ableton Live. Use before stem exports, sidechain reconstruction or FX substitutions where signal placement affects the result.
+---
+
+# Establish the signal before changing it
+
+Resolve saved and live state on a separate lab lineage. Use the typed bridge and reconcile unknown effects before retrying. Never edit the Set XML. Record the current build, project signature, sample rate, common start, tempo map, frame count and source hashes locally.
+
+- Identify each signal by project, track, device and position. Display labels can repeat. A Nebula effect already observing the required point needs no extra insert. Satellite is a stream prototype until a hosted adapter is verified. Use existing ChibiTap capabilities for live capture.
+- Check faders, panning, sends and return paths. The last insert may still precede a fader. Trace bypassed parents and automation even when a child's saved switch is on.
+- Separate audible stems, control-only keys and reference prints. Never sum a group alongside the same children or apply ducking twice. For timing-critical keys, use a routed audio signal. A latest-block visualization can be early or late.
+- Capture both the upstream feed for each proposed replacement and its processed anchor. Keep tails and pre-roll. Compare the unchanged sum with a simultaneous pre-master print. Check offsets and polarity before measuring the residual. Compare repeated unchanged renders to estimate the noise floor.
+- If reconstruction fails, isolate a bus, return or key. Document uncertainty and restrict the experiment to what the prints establish. A drums-plus-bass trial cannot certify a finished master.
+
+For the existing capture interface see [capture topology](../../../docs/capture-topology.md). Once timing and boundaries are known, use carrier-mix-evaluation for comparisons.

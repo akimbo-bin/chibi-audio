@@ -1,8 +1,10 @@
 > **Current delivery policy (OWNER_OUTCOME_DELIVERY_20261016_V1):** [Outcome delivery contract](docs/OUTCOME_DELIVERY_CONTRACT.md) controls work ownership, continuity, proportional specs and outcome-based reporting. Older activity/staffing quotas and repeated-history/stop-on-repairable-blocker instructions below are superseded; project requirements, technical acceptance, permissions, budgets and safety remain in force. Historical observations are not current runtime claims.
 
-﻿# Operator rules
+# Nebula Carrier operator rules
+- Start with [the Carrier decision](docs/carrier.md). ARA is deferred until the owner has Live 13. Preserve the existing Live IDs and CLI aliases.
+- Use [carrier-capture](.agents/skills/carrier-capture/SKILL.md) for signal placement and [carrier-mix-evaluation](.agents/skills/carrier-mix-evaluation/SKILL.md) for mix trials. Promote repeatable lessons with conditions and counterexamples. Keep private evidence local.
 - Preserve artist intent; do not generate or replace musical material unless explicitly asked.
-- Chibi Core is the eventual workflow authority; this repository supplies production capabilities, not a second scheduler or task database.
+- Core remains the scheduling authority when integrated. Offline trials run independently.
 - Observe fresh project state before every mutation batch.
 - Prefer typed Live/bridge operations over GUI automation.
 - Never silently fall back to mouse/keyboard automation when a structured operation fails.
