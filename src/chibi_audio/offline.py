@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import secrets
 import subprocess
@@ -195,12 +196,35 @@ DUCK_LIMITS = {
 DUCK_NAMES = {"threshold": "thr", "attack": "atk", "release": "rel"}
 
 
-def validate(candidate, binary, keys):
+def validate_lane(value, limits, frames, name):
+    lo, hi = limits
+    if type(value) in (int, float) and lo <= value <= hi:
+        return
+    if not isinstance(value, list) or not 2 <= len(value) <= 4096:
+        raise ValueError(
+            f"expected {name} in [{lo}, {hi}] or 2 to 4096 automation points"
+        )
+    last = -1
+    for point in value:
+        if not isinstance(point, list) or len(point) != 2:
+            raise ValueError(f"expected [frame, value] for {name}")
+        at, level = point
+        if type(at) is not int or not last < at < frames:
+            raise ValueError(f"{name} frames must increase within the render")
+        if type(level) not in (float, int) or not lo <= level <= hi:
+            raise ValueError(f"invalid {name} automation value")
+        last = at
+
+
+def lane(points, frames):
+    times, values = zip(*points, strict=True)
+    return np.interp(np.arange(frames), times, values).astype(np.float32)
+
+
+def validate(candidate, binary, keys, frames):
     if isinstance(candidate, dict) and set(candidate) == {"gain_db"}:
-        value = candidate["gain_db"]
-        if type(value) in (float, int) and -12 <= value <= 12:
-            return
-        raise ValueError("expected gain_db within ±12 dB")
+        validate_lane(candidate["gain_db"], (-12, 12), frames, "gain_db")
+        return
     if not isinstance(candidate, dict) or len(candidate) != 1:
         raise ValueError("provide a single candidate action")
     if "duck_eq" in candidate:
@@ -213,21 +237,38 @@ def validate(candidate, binary, keys):
     elif "compressor" in candidate:
         knobs = candidate["compressor"]
         limits = LIMITS
-        if not isinstance(knobs, dict) or knobs.keys() != limits.keys():
+        if not isinstance(knobs, dict) or knobs.keys() - {"lookahead"} != limits.keys():
             raise ValueError("provide compressor threshold, ratio, attack and release")
+        delay = knobs.get("lookahead", 0)
+        if type(delay) not in (int, float) or not 0 <= delay <= 10:
+            raise ValueError("compressor lookahead must be fixed within 0 to 10 ms")
     else:
         raise ValueError("expected gain_db, compressor or duck_eq")
     for name, (lo, hi) in limits.items():
         value = knobs[name]
+        if name == "threshold" and "compressor" in candidate:
+            validate_lane(value, (lo, hi), frames, name)
+            continue
         if type(value) not in (float, int) or not lo <= value <= hi:
             raise ValueError(f"invalid {name}")
     if binary is None:
         raise ValueError("native processing requires --unit-pipe")
 
 
+def context_frames(candidate, rate):
+    ms = candidate.get("compressor", {}).get("lookahead", 0)
+    # Match the native fixed tap (f32 arithmetic, halves round away from zero).
+    samples = np.float32(ms) * np.float32(0.001) * np.float32(rate)
+    return math.floor(float(samples) + 0.5)
+
+
 def process(target, candidate, binary, meter, first, end, keys):
     if "gain_db" in candidate:
-        return target * gain(candidate["gain_db"]), 0.0
+        db = candidate["gain_db"]
+        if isinstance(db, list):
+            db = lane(db, len(target))[:, None]
+        return target * gain(db), 0.0, 0
+    aligned = False
     if "duck_eq" in candidate:
         knobs = candidate["duck_eq"]
         settings = "b10_on=1,b10_dyn=1,b10_dmode=2," + ",".join(
@@ -236,10 +277,23 @@ def process(target, candidate, binary, meter, first, end, keys):
         args = ["point_eq", "--key-stdin"]
         samples = np.column_stack((target, keys[knobs["key"]][: len(target)]))
     else:
-        settings = ",".join(f"{k}={candidate['compressor'][k]}" for k in LIMITS)
-        settings += ",auto=0,sub_safe=0"
+        knobs = candidate["compressor"]
+        automated = isinstance(knobs["threshold"], list)
+        aligned = automated or "lookahead" in knobs
+        values = dict(knobs)
         args = ["compressor"]
         samples = target
+        if automated:
+            threshold = lane(knobs["threshold"], len(target))
+            samples = np.column_stack((target, threshold))
+            values["threshold"] = float(threshold[0])
+            args.append("--threshold-stdin")
+        elif aligned:
+            args.append("--aligned")
+        settings = ",".join(f"{k}={values[k]}" for k in LIMITS)
+        settings += ",auto=0,sub_safe=0"
+        if aligned:
+            settings += f",lookahead={knobs.get('lookahead', 0)}"
     env = dict(os.environ, SET=settings, RATE=str(meter.rate))
     try:
         child = subprocess.run(
@@ -252,14 +306,23 @@ def process(target, candidate, binary, meter, first, end, keys):
         )
     except subprocess.TimeoutExpired as exc:
         raise ValueError("unit_pipe timed out") from exc
-    if child.returncode or len(child.stdout) != target.nbytes:
+    payload = child.stdout
+    latency = 0
+    if aligned:
+        if len(payload) < 8 or payload[:4] != b"NBL1":
+            raise ValueError("expected unit_pipe with aligned compressor support")
+        latency = int.from_bytes(payload[4:8], "little")
+        if latency != context_frames(candidate, meter.rate):
+            raise ValueError("unexpected compressor latency")
+        payload = payload[8:]
+    if child.returncode or len(payload) != target.nbytes:
         raise ValueError("unit_pipe failed or returned an incorrect frame count")
-    audio = np.frombuffer(child.stdout, dtype="<f4").reshape(target.shape)
+    audio = np.frombuffer(payload, dtype="<f4").reshape(target.shape)
     if not np.isfinite(audio).all():
         raise ValueError("invalid DSP samples")
     # Restore the processed stem before matching the whole sum.
     trim = loudness(meter, target[first:end]) - loudness(meter, audio[first:end])
-    return audio * gain(trim), trim
+    return audio * gain(trim), trim, latency
 
 
 def audition(meter, original, matched, swap):
@@ -289,7 +352,7 @@ def render(
     level = loudness(meter, baseline)
     original_peak = peak(baseline)
     report = {
-        "schema": "nebula-carrier/offline-v2",
+        "schema": "nebula-carrier/offline-v3",
         "start": plan["stems"][0]["start"] + first,
         "frames": len(baseline),
         "rate": rate,
@@ -306,13 +369,22 @@ def render(
         binary = binary.resolve(strict=True)
         report["unit_pipe_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     for candidate in plan["candidates"]:
-        validate(candidate, binary, keys)
+        validate(candidate, binary, keys, len(target))
+    # A single guard for the entire batch prevents candidate selection from moving
+    # the boundary. Every candidate gets at most its own detector context.
+    guard = max(context_frames(c, rate) for c in plan["candidates"])
+    check_start = end + guard
+    if "check_end" in plan and len(target) - check_start < rate // 2:
+        raise ValueError("reserve half a second after compressor lookahead")
+    report["detector_context_frames"] = guard if "check_end" in plan else 0
     best = None
     for candidate in plan["candidates"]:
-        audio, restore = process(
-            target[:end], candidate, binary, meter, first, end, keys
+        # Only the exact future detector context can influence the scored samples.
+        stop = end + context_frames(candidate, rate)
+        audio, restore, delay = process(
+            target[:stop], candidate, binary, meter, first, end, keys
         )
-        raw = combine(audio)[first:end]
+        raw = combine(audio[:end])[first:end]
         trim = level - loudness(meter, raw)
         matched = raw * gain(trim)
         change = original_peak - peak(matched)
@@ -320,6 +392,7 @@ def render(
             {
                 "settings": candidate,
                 "raw_sha256": fingerprint(raw),
+                "latency_frames": delay,
                 "restore_db": restore,
                 "match_db": trim,
                 "peak_reduction_db": change,
@@ -330,7 +403,11 @@ def render(
             report["audition_index"] = len(report["results"]) - 1
 
     chosen = report["results"][report["audition_index"]]
-    replay, _ = process(target, chosen["settings"], binary, meter, first, end, keys)
+    replay, _, delay = process(
+        target, chosen["settings"], binary, meter, first, end, keys
+    )
+    if delay != chosen["latency_frames"]:
+        raise ValueError("selected render changed latency")
     replay = combine(replay)
     if fingerprint(replay[first:end]) != chosen["raw_sha256"]:
         raise ValueError("selected render failed replay")
@@ -346,13 +423,14 @@ def render(
     report["audition_trim_db"], pair = audition(meter, baseline, best[1], swap)
     files = {"baseline": baseline, "A": pair[0], "B": pair[1]}
     if "check_end" in plan:
-        reference = original[end:]
-        applied = replay[end:] * gain(chosen["match_db"])
+        reference = original[check_start:]
+        applied = replay[check_start:] * gain(chosen["match_db"])
         delta = loudness(meter, applied) - loudness(meter, reference)
         rematched = applied * gain(-delta)
         trim, pair = audition(meter, reference, rematched, swap)
         files.update({"check-A": pair[0], "check-B": pair[1]})
         report["check"] = {
+            "start": plan["stems"][0]["start"] + check_start,
             "frames": len(reference),
             "audition_trim_db": trim,
             "fixed_delta_lu": delta,

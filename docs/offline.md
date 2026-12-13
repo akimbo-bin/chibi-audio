@@ -28,7 +28,7 @@ Path("package.json").write_text(json.dumps(package, indent=2), encoding="utf8")
 
 Run `nebula-carrier offline package.json trial-01 --blind`. All input paths resolve inside the package directory. Each source needs a unique ID and file. Use `mix` for audible sources and `key` for control-only files. Keys are validated and excluded from summing. A keyed EQ can read one aligned control stem. Use equal file lengths and one rate of 44100, 48000, 88200, 96000 or 192000 Hz. Prefer float WAV.
 
-The half-open window uses frames relative to the file start. Audio before it warms the processor. Optional `check_end` reserves the immediately following passage, excluded from selection. Both windows must last at least half a second. Use short excerpts as the engine buffers the input. Keep normalization off and the original prints intact.
+The half-open window uses frames relative to the file start. Audio before it warms the processor. Optional `check_end` reserves the following passage after any detector context, excluded from selection. Both windows must last at least half a second. Use short excerpts as the engine buffers the input. Keep normalization off and the original prints intact.
 
 ## Buses and signal order
 
@@ -44,7 +44,7 @@ package["target"] = "kit"
 
 Each bus sums its inputs in order, applies an optional −12 to +12 dB trim (default 0), then applies the trial if targeted. A parent receives that result once. Every audible node without a parent feeds Main in declaration order, stems before buses. IDs must be unique across both lists. Empty buses, feedback, repeated inputs, missing IDs and audible routes from keys fail validation. A group print and the children it already contains still count twice if supplied as separate files. Check this at capture.
 
-The renderer precomputes fixed branches, then replays the path to Main. The v2 report includes the routing list. Older flat packages still work. For three or more stems the explicit ordering can change rounding from v1, which summed the target last. Compare hashes within the same renderer version.
+The renderer precomputes fixed branches, then replays the path to Main. The v3 report includes the routing list, automation, per-candidate latency and the check start. Older flat packages still work. For three or more stems the explicit ordering can change rounding from v1, which summed the target last. Compare hashes within the same renderer version.
 
 ## Native trial
 
@@ -63,6 +63,25 @@ package["candidates"] = [
 
 Threshold spans −60 to 0 dB, ratio 1 to 20, attack 0.1 to 200 ms and release 10 to 2000 ms. The native adapter sets AUTO and SUB SAFE off. It restores the compressed stem's window loudness before summing. Gain-only moves intentionally change balance.
 
+## Gain rides and compressor automation
+
+A candidate can replace a constant `gain_db` or compressor `threshold` with a list of 2–4096 `[frame, dB]` points. Times are integer file frames starting at zero, including pre-roll. Use strictly increasing frames below `check_end` (or the window end if there is no check). Values interpolate linearly in decibels and hold the nearest endpoint outside the curve. The same limits apply to fixed and automated values. Use explicit zero points to leave the surrounding gain untouched.
+
+```python
+package["candidates"] = [
+    {"gain_db": 0},
+    {"gain_db": [[96000, 0], [98400, -1], [108000, -1], [110400, 0]]},
+    {"compressor": {
+        "threshold": [[0, 0], [96000, 0], [98400, -18], [108000, -18], [110400, 0]],
+        "ratio": 3, "attack": 1, "release": 65, "lookahead": 3,
+    }},
+]
+```
+
+Use a current native build for threshold rides or explicit lookahead. Threshold values reach the detector at the input frame. Release can continue after a point. Compressor lookahead is fixed at 0–10 ms per candidate. The adapter reads the actual delay, flushes the delayed samples at the end, then removes the leading delay before summing with the other stems. The CLI checks the reported frame count and latency. Existing fixed compressor settings without `lookahead` still use the legacy stereo interface. This build also fixes an initial ramp from factory compressor settings on that path. To reproduce a historical trial exactly, use its saved executable hash and renderer revision.
+
+The selection window always stays the same length. With `check_end`, each candidate may read its own lookahead beyond the window. The shared check begins after the **largest** such delay in the batch. For example, at 48 kHz, 6.2 ms reserves 298 frames. Leave at least half a second after this interval. `detector_context_frames` records the reservation. `check.start` gives the first check frame in project coordinates. Without a check the renderer supplies silence beyond the file window. For comparisons across batches, use the same lookahead range or align to the common check interval.
+
 ## Aligned ducking
 
 For an independent control print called `trigger.wav`, start from an **unducked** bass stem. Add this to the first example before writing the package. These settings exercise the routing.
@@ -79,7 +98,7 @@ package["candidates"] = [
 
 Use a build supporting `unit_pipe point_eq --key-stdin`. It reads interleaved float32 L, R, key L, key R and returns stereo. Both signals start together at frame zero, including pre-roll. Point 10 uses a bell in DUCK mode. The detector hears the selected band of the control print. The audible target gets a loudness correction before the full mix match.
 
-All eight fields are required. The key must name a control-only stem. Frequency spans 20–20,000 Hz, gain −12 to 0 dB, Q 0.2–10, threshold −60 to 0 dB, ratio 1–10, attack 0.5–200 ms and release 5–1,000 ms. This path assumes zero reported latency. Sends, arbitrary chains, automation and plugin delay compensation remain future work.
+All eight fields are required. The key must name a control-only stem. Frequency spans 20–20,000 Hz, gain −12 to 0 dB, Q 0.2–10, threshold −60 to 0 dB, ratio 1–10, attack 0.5–200 ms and release 5–1,000 ms. This path assumes zero reported latency. Sends, arbitrary chains, variable latency and automation of other controls remain future work.
 
 ## Reading a trial
 

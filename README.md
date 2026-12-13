@@ -16,7 +16,7 @@ nebula-carrier --help
 nebula-carrier offline ./session/package.json ./trial-01 --blind
 ```
 
-Start with a gain comparison. Use nested buses to test a stem or group. Native compression and keyed EQ require a trusted local build of Nebula's Rust `unit_pipe` example. The CLI writes matched auditions and a reproducible report to a new directory. The offline path never opens Live.
+Start with a gain comparison. Use nested buses to test a stem or group. Gain rides, compressor threshold automation and fixed compressor lookahead are supported offline. Native compression and keyed EQ require a trusted local build of Nebula's Rust `unit_pipe` example. The CLI writes matched auditions and a reproducible report to a new directory. The offline path never opens Live.
 
 ## Working with a model
 

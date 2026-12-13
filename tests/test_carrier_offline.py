@@ -337,3 +337,250 @@ def test_unity_bus_sum_does_not_depend_on_which_input_is_targeted(tmp_path, proj
         json.loads(first.stdout)["baseline_sha256"]
         == json.loads(second.stdout)["baseline_sha256"]
     )
+
+
+def test_gain_ride_uses_file_frames_and_linear_db_on_both_sides_of_check(
+    tmp_path, project
+):
+    project.update(
+        window=[12000, 48000],
+        check_end=96000,
+        target="kit",
+        buses=[{"id": "kit", "inputs": ["drums"]}],
+        candidates=[{"gain_db": [[20001, 0], [30001, -6], [50001, -6], [60001, 0]]}],
+    )
+    result = run(tmp_path, project)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["replay_verified"]
+    drums, bass = [sf.read(tmp_path / f"{stem}.wav")[0] for stem in ("drums", "bass")]
+    for name, start, probes, trim in [
+        (
+            "B",
+            12000,
+            [(13001, 0), (20001, 0), (25001, -3), (30001, -6), (47999, -6)],
+            report["audition_trim_db"],
+        ),
+        (
+            "check-B",
+            48000,
+            [(48001, -6), (55001, -3), (60001, 0), (80001, 0)],
+            report["check"]["audition_trim_db"] - report["check"]["fixed_delta_lu"],
+        ),
+    ]:
+        audio, _ = sf.read(tmp_path / f"trial/{name}.wav")
+        for frame, db in probes:
+            expected = bass[frame] + drums[frame] * 10 ** (db / 20)
+            scale = 10 ** ((trim + report["results"][0]["match_db"]) / 20)
+            np.testing.assert_allclose(
+                audio[frame - start], expected * scale, atol=1e-7
+            )
+
+
+def test_lookahead_preserves_first_and_last_sample_and_reserves_detector_context(
+    tmp_path, project
+):
+    import os
+
+    binary = os.environ.get("NEBULA_UNIT_PIPE")
+    if not binary:
+        pytest.skip("supply unit_pipe with aligned compressor support")
+    path = tmp_path / "drums.wav"
+    audio, rate = sf.read(path)
+    audio[[0, 47992, 48290, -1]] = [0.45, -0.33]
+    sf.write(path, audio, rate, subtype="FLOAT")
+    project["stems"][0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    project.update(
+        window=[0, 47993],
+        check_end=96000,
+        candidates=[
+            {
+                "compressor": {
+                    "threshold": 0,
+                    "ratio": 1,
+                    "attack": 1,
+                    "release": 60,
+                    "lookahead": 6.2,
+                }
+            }
+        ],
+    )
+    result = run(tmp_path, project, "--unit-pipe", binary)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["results"][0]["latency_frames"] == 298
+    assert report["check"]["start"] == 200 + 47993 + 298
+    assert report["check"]["frames"] == 96000 - 47993 - 298
+    for prefix in ("", "check-"):
+        before, after = [
+            sf.read(tmp_path / f"trial/{prefix}{name}.wav")[0] for name in "AB"
+        ]
+        np.testing.assert_allclose(before, after, atol=2e-6)
+
+
+def test_threshold_automation_changes_reduction_and_holdout_cannot_change_selection(
+    tmp_path, project
+):
+    import os
+
+    binary = os.environ.get("NEBULA_UNIT_PIPE")
+    if not binary:
+        pytest.skip("supply unit_pipe with threshold automation support")
+    project.update(
+        window=[0, 48000],
+        check_end=96000,
+        stems=project["stems"][:1],
+        candidates=[
+            {
+                "compressor": {
+                    "threshold": [
+                        [0, 0],
+                        [13001, 0],
+                        [16003, -42],
+                        [62001, -42],
+                        [65001, 0],
+                    ],
+                    "ratio": 8,
+                    "attack": 1,
+                    "release": 15,
+                    "lookahead": 5,
+                }
+            }
+        ],
+    )
+    first = run(tmp_path, project, "--unit-pipe", binary)
+    assert first.returncode == 0, first.stderr
+    report = json.loads(first.stdout)
+    assert report["replay_verified"]
+    start = report["check"]["start"] - 200
+    assert start == 48240
+    a = sf.read(tmp_path / "trial/B.wav")[0]
+    b = sf.read(tmp_path / "trial/check-B.wav")[0]
+    assert np.std(a[30000:]) < np.std(a[:11000]) * 0.25
+    assert np.std(b[:11000]) < np.std(b[30000:]) * 0.25
+    path = tmp_path / "drums.wav"
+    samples, rate = sf.read(path)
+    samples[start:] *= 6
+    sf.write(path, samples, rate, subtype="FLOAT")
+    project["stems"][0]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    second = run(tmp_path, project, "--unit-pipe", binary, out="changed")
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["results"] == report["results"]
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        {"gain_db": [[0, -3]]},
+        {"gain_db": [[0, 0], [0, -2]]},
+        {"gain_db": [[0, 0], [96000, 0]]},
+        {"gain_db": [[0, 0], [2, True]]},
+        {"gain_db": [[0, 0], [5, -13]]},
+        {"gain_db": [[0, 0], [2.5, 0]]},
+        {"gain_db": [[0, 0], ["oops"]]},
+        {
+            "compressor": {
+                "threshold": [[0, 0], [20, -65]],
+                "attack": 1,
+                "release": 30,
+                "ratio": 2,
+            }
+        },
+        {
+            "compressor": {
+                "threshold": -20,
+                "attack": 1,
+                "release": 30,
+                "ratio": 2,
+                "lookahead": [[0, 1], [40, 5]],
+            }
+        },
+        {
+            "compressor": {
+                "threshold": -20,
+                "attack": 1,
+                "release": 30,
+                "ratio": 2,
+                "lookahead": 11,
+            }
+        },
+    ],
+)
+def test_reject_invalid_lane_before_render(tmp_path, project, candidate):
+    project["candidates"].append(candidate)
+    result = run(tmp_path, project, "--unit-pipe", sys.executable)
+    assert result.returncode == 2
+    assert not (tmp_path / "trial").exists()
+
+
+def test_too_short_check_after_lookahead_is_rejected_before_dsp(tmp_path, project):
+    project.update(
+        window=[0, 48000],
+        check_end=72000,
+        candidates=[
+            {
+                "compressor": {
+                    "threshold": -12,
+                    "ratio": 2,
+                    "attack": 1,
+                    "release": 50,
+                    "lookahead": 2.3,
+                }
+            }
+        ],
+    )
+    result = run(tmp_path, project, "--unit-pipe", sys.executable)
+    assert result.returncode == 2
+    assert "after compressor lookahead" in result.stderr
+    assert not (tmp_path / "trial").exists()
+
+
+def test_zero_lookahead_and_flat_lane_reproduce_static_compression(tmp_path, project):
+    import os
+
+    binary = os.environ.get("NEBULA_UNIT_PIPE")
+    if not binary:
+        pytest.skip("supply unit_pipe with threshold automation support")
+    knobs = {"threshold": -30, "ratio": 3, "attack": 2, "release": 80}
+    project["candidates"] = [
+        {"compressor": knobs},
+        {"compressor": dict(knobs, lookahead=0)},
+        {"compressor": dict(knobs, threshold=[[0, -30], [62001, -30]])},
+    ]
+    result = run(tmp_path, project, "--unit-pipe", binary)
+    assert result.returncode == 0, result.stderr
+    results = json.loads(result.stdout)["results"]
+    assert len({row["raw_sha256"] for row in results}) == 1
+
+
+def test_native_unity_is_transparent_from_frame_zero_at_all_package_rates():
+    import os
+
+    binary = os.environ.get("NEBULA_UNIT_PIPE")
+    if not binary:
+        pytest.skip("supply unit_pipe with aligned compressor support")
+    x = np.random.default_rng(55).uniform(-0.2, 0.2, (3217, 2)).astype("<f4")
+    for rate in (44100, 48000, 88200, 96000, 192000):
+        for ms in (None, 0, 6.2, 10):
+            settings = "threshold=0,ratio=1,attack=1,release=60,auto=0,sub_safe=0"
+            args = [binary, "compressor"]
+            if ms is not None:
+                settings += f",lookahead={ms}"
+                args.append("--aligned")
+            payload = subprocess.run(
+                args,
+                input=x.tobytes(),
+                capture_output=True,
+                check=True,
+                env=dict(os.environ, SET=settings, RATE=str(rate)),
+                timeout=20,
+            ).stdout
+            if ms is not None:
+                assert payload[:4] == b"NBL1"
+                assert int.from_bytes(payload[4:8], "little") == int(
+                    rate * ms / 1000 + 0.5
+                )
+                payload = payload[8:]
+            np.testing.assert_array_equal(
+                np.frombuffer(payload, "<f4").reshape(x.shape), x
+            )
