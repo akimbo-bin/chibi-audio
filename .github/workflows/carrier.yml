@@ -1,0 +1,30 @@
+name: Carrier
+
+on:
+  pull_request:
+    paths:
+      - "native/satellite/**"
+      - "src/chibi_audio/cli.py"
+      - "src/chibi_audio/offline.py"
+      - "tests/test_carrier_offline.py"
+      - "pyproject.toml"
+      - ".github/workflows/carrier.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stream-and-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e '.[offline]' pytest
+      - run: nebula-carrier offline --help
+      - run: chibi-audio --help
+      - run: python -m pytest -q tests/test_carrier_offline.py
+      - run: cargo test --manifest-path native/satellite/Cargo.toml --locked
+      - run: cargo clippy --manifest-path native/satellite/Cargo.toml --all-targets -- -D warnings

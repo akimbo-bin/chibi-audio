@@ -6,3 +6,9 @@ __pycache__/
 plugin-catalog.json
 
 *.egg-info/
+native/satellite/target/
+build/
+dist/
+*.wav
+*.als
+*.flac

@@ -1,8 +1,8 @@
-# Chibi Audio Vision
+# Nebula Carrier vision
 
 ## What we are building
 
-Chibi Audio is a dedicated music-production system analogous in spirit to Vision for video editing: Chibi Core remains the eventual workflow authority, while Ableton Live, local analysis tools, and workstation automation are execution surfaces.
+Nebula Carrier is an artist-directed mixing workspace. The [Carrier decision](docs/carrier.md) defines the current product, implementation order and acceptance criteria. The original Live and Core workflows below remain available as integration paths.
 
 The objective is to make an AI worker useful inside an existing human-made production workflow. It should understand the project deeply enough to help with:
 
@@ -25,11 +25,11 @@ The objective is to make an AI worker useful inside an existing human-made produ
 
 The long-term analysis goal is a **synthetic hearing stack**: structured Ableton state, aligned source/track/bus/master captures, deterministic DSP measurements, psychoacoustic and masking evidence, playback-translation profiles, reference tracks, semantic audio features and real listening validation. No individual sensor is treated as musical truth. The reasoning model integrates these senses into testable production hypotheses.
 
-Sidechain analysis is one important example of why the stack needs both project state and audio evidence. Knowing that a compressor, Trackspacer-like spectral processor or volume shaper is routed to a kick/snare/vocal is not enough: Chibi should be able to measure the real gain or spectral-reduction envelope, its timing relative to the trigger, the residual collision after processing, any recovered downstream headroom, and whether the routing still matches the producer's intent.
+Sidechain analysis is one important example of why the stack needs both project state and audio evidence. Knowing that a compressor, Trackspacer-like spectral processor or volume shaper is routed to a kick/snare/vocal is not enough: Carrier should be able to measure the real gain or spectral-reduction envelope, its timing relative to the trigger, the residual collision after processing, any recovered downstream headroom, and whether the routing still matches the producer's intent.
 
 ## What it is not
 
-Chibi Audio is not Suno and is not intended to replace composition or generate generic finished songs. It is not a second workflow authority beside Chibi Core. It must not flatten, destructively rewrite, or silently reorganize a Live Set. It is also not intended to become one giant Max for Live patch responsible for networking, persistence, orchestration, analysis, and editing.
+Protect composition, source material and session organization. Preserve the artist's choices and require explicit authorization for destructive work.
 
 It is also not an autonomous declaration engine for whether music objectively `sounds good`. Technical and perceptual evidence can reveal likely problems and predict translation failures, but artistic acceptance remains with the artist.
 
@@ -39,11 +39,11 @@ An iterative optimization mode may decide that one measured candidate is better 
 
 ### Workflow planes and durable commands
 
-Chibi Audio exposes four repeatable workflow intents: `organize`, `mix`, `sidechain`, and `master`. They share one stable contract across CLI, MCP/ChatGPT, and Chibi Core; the caller is an invocation surface, while Chibi Core is the durable workflow authority for resumable multi-wave work.
+Carrier retains four workflow intents through the original CLI and bridge. They cover organization, mixing, sidechains and mastering. Offline evaluation runs locally without Core.
 
 `organize` is normally the first plane when project context is missing or stale. It dissects the Set, applies or proposes presentation/structure changes according to `PROJECT_ORGANIZATION.md`, and persists a project knowledge graph that later workers reuse. `mix` consumes that context and may invoke `sidechain` and `master` as specialist child workflows. `sidechain` and `master` may also be called directly. See `docs/workflow-commands.md` and issue #27.
 
-A request such as "take control of Ableton and work on the mix for hours" should create or resume a Core-owned workflow with checkpoints, budgets, best-so-far state and worker turnover; it should not depend on one chat remaining alive. Live mutation remains serialized through one effect-certain executor.
+Long-running production workflows can still use Core checkpoints. Serialize changes to Live and verify their effects.
 
 The default production loop is:
 
@@ -70,7 +70,7 @@ For goal-level requests where the artist explicitly authorizes iteration, Chibi 
 
 ### Hierarchical mix orchestration
 
-For real mix work, Chibi should reason hierarchically rather than brute-force one parameter at a time. Chibi Core moves forward into the active mix loop as the durable workflow authority: one **Mix Orchestrator** owns the best-so-far Set, section goal, evidence graph and experiment budget, while specialist workers investigate buses, sources, sidechains, references and translation in parallel. Workers may propose experiments, but they do not become independent workflow authorities.
+For mix work, start with the section and its buses. Descend to individual sources when evidence points to them. A single experiment record holds the baseline, goal, changes, budget and audition results.
 
 The execution model is deliberately asymmetric:
 
@@ -82,7 +82,7 @@ The execution model is deliberately asymmetric:
 
 The audio plane should also be hierarchical. Use a short synchronized **bus census** first, then a **suspect-bus census** with that bus's children, then **surgical pre/post captures** only for implicated processors. Diagnostic windows should normally be a few seconds around known stress events; full-drop/full-song captures are acceptance checks for candidates that already won the fast diagnostic round. ChibiTap remains the authoritative surgical evidence path while a faster native/offline render executor is investigated for bulk work.
 
-For loudness work in particular, Chibi should reason about a **clean-loudness knee** rather than maximizing LUFS blindly: the point where more master drive increasingly produces crest collapse, bass flattening, pumping, harshness, clipping or cross-band distortion instead of useful perceived loudness. Sidechain changes are a first-class upstream strategy in that search when time-frequency collisions are creating the loudness bottleneck.
+For loudness work in particular, Carrier should reason about a **clean-loudness knee** rather than maximizing LUFS blindly: the point where more master drive increasingly produces crest collapse, bass flattening, pumping, harshness, clipping or cross-band distortion instead of useful perceived loudness. Sidechain changes are a first-class upstream strategy in that search when time-frequency collisions are creating the loudness bottleneck.
 
 The artist remains the authority on whether a subjective change actually sounds better.
 

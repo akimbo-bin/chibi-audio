@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from .als import dumps_report, inspect_set
@@ -55,8 +56,17 @@ def _json_object_arg(value: str) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="chibi-audio")
+    legacy = Path(sys.argv[0]).stem == "chibi-audio"
+    parser = argparse.ArgumentParser(prog="chibi-audio" if legacy else "nebula-carrier",
+                                     description="Nebula Carrier")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    offline = sub.add_parser("offline", help="Compare aligned stereo stems without opening Live")
+    offline.add_argument("package", type=Path)
+    offline.add_argument("output", type=Path)
+    offline.add_argument("--unit-pipe", type=Path, help="Trusted local Nebula unit_pipe executable")
+    offline.add_argument("--reconstruct", action="store_true", help="Compare the routed sum with pre-Main prints")
+    offline.add_argument("--blind", action="store_true", help="Randomize A/B and save a separate answer key")
 
     inspect = sub.add_parser("inspect-set", help="Read an Ableton .als file without modifying it")
     inspect.add_argument("path")
@@ -95,7 +105,7 @@ def main() -> None:
     places = sub.add_parser("scan-ableton-places", help="Read user Places from Ableton Library.cfg")
     places.add_argument("library_cfg")
 
-    live_status = sub.add_parser("live-status", help="Read the local Chibi Audio bridge status")
+    live_status = sub.add_parser("live-status", help="Read the local Nebula Carrier bridge status")
     live_status.add_argument("--host", default="127.0.0.1")
     live_status.add_argument("--port", type=int, default=18765)
 
@@ -207,7 +217,22 @@ def main() -> None:
     capture_session.add_argument("--no-analysis", action="store_true")
 
     args = parser.parse_args()
-    if args.command == "inspect-set":
+    if args.command == "offline":
+        try:
+            from .offline import reconstruct, render
+        except ImportError as exc:
+            parser.error(f"Install nebula-carrier[offline] first ({exc})")
+        try:
+            if args.reconstruct:
+                if args.blind or args.unit_pipe:
+                    parser.error("reconstruction cannot use --blind or --unit-pipe")
+                trial = reconstruct(args.package, args.output)
+            else:
+                trial = render(args.package, args.output, args.unit_pipe, blind=args.blind)
+            print(json.dumps(trial, allow_nan=False))
+        except (ValueError, OSError, RuntimeError) as exc:
+            parser.error(str(exc))
+    elif args.command == "inspect-set":
         print(dumps_report(inspect_set(args.path)))
     elif args.command == "organize":
         report = inspect_set(args.path)

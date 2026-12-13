@@ -1,4 +1,6 @@
 # KISSKISSKISS pilot
+
+**Carrier update, December 2026.** Follow the [current migration plan](carrier.md). The observations, open Set state and counts below describe earlier pilot sessions. Reconcile before using them for a new comparison.
 This song is the proving ground for Chibi Audio. The goal is not to perfect the entire system before touching music; the goal is to prove a safe, repeatable loop that can improve a real human-made track.
 ## Safety boundary
 - The artist's original project is read-only for Chibi Audio experiments.
